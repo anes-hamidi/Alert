@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>مستقبل إنذار نداء أمان — شاشة الهاتف</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body style="display:flex; flex-direction:column; align-items:center; justify-content:center; padding:18px;">
+  <div style="width:100%; max-width:380px; display:flex; flex-direction:column; gap:12px;">
+    <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap;">
+      <a href="/" class="btn btn-sm">← غرفة العمليات</a>
+      <a href="/volunteer" class="btn btn-sm btn-amber">🤝 حساب المتطوع</a>
+      <span id="connPill" class="pill"><span id="dot" class="dot"></span><span id="statusTxt">اتصال...</span></span>
+    </div>
+
+    <div style="display:flex; gap:6px; flex-wrap:wrap;">
+      <button id="armBtn" type="button" class="btn btn-sm btn-green" style="flex:1;">🔊 تفعيل صوت الإنذار</button>
+      <button id="useGpsBtn" type="button" class="btn btn-sm btn-blue">📍 موقعي الفعلي (GPS)</button>
+      <button id="watchGpsBtn" type="button" class="btn btn-sm">📡 بث مباشر للموقع</button>
+    </div>
+
+    <div class="phone-frame" style="max-width:100%;">
+      <div class="phone-notch"></div>
+      <div class="phone-statusbar">
+        <span id="clockTxt">00:35</span>
+        <span>نداء أمان • مستقبِل طوارئ</span>
+      </div>
+      <div id="mobileScreen" class="phone-screen"></div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+  <script src="/audio.js"></script>
+  <script src="/phone.js"></script>
+</body>
+</html>

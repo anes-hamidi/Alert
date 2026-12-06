@@ -1,0 +1,12 @@
+node_modules/
+.env
+.env.*
+!.env.example
+*.pem
+certs/
+backups/
+data/uploads_sandbox/
+infra/osrm-data/
+infra/tiles-data/
+mobile_flutter/.dart_tool/
+mobile_flutter/build/

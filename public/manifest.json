@@ -1,0 +1,11 @@
+{
+  "name": "نداء أمان — النسخة التجريبية للمتطوعين",
+  "short_name": "نداء أمان",
+  "description": "نظام الإنذار السريع عن اختفاء الأطفال عبر الاشتراك المباشر والتطوع الجغرافي",
+  "start_url": "/phone",
+  "display": "standalone",
+  "background_color": "#080d17",
+  "theme_color": "#ef4444",
+  "lang": "ar",
+  "dir": "rtl"
+}

@@ -1,0 +1,9 @@
+# Nidaa Aman (نداء أمان) — System Architecture
+
+## 1. High-Level Components
+- **API Cluster (`src/app.js`, `server.js`)**: Stateless Express instances behind Nginx load balancer (`docker-compose.prod.yml` / `infra/k8s/deployment.yaml`), hardened with `helmet`, strict `CORS_ORIGINS`, `zod` validation, Redis IP+device rate limits, and redacted `pino` JSON logs with `x-request-id`.
+- **Database (`PostgreSQL 16 + PostGIS`)**: Persistent storage (`migrations/1733443200000_phase0_foundations.js`) with `GiST` spatial indexes for `ST_DWithin` geofence targeting, preapproved `workstations`, RBAC `users`, `alert_versions`, `volunteer_participation_requests`, `delivery_receipts`, and trigger-protected append-only `audit_log`.
+- **Messaging & Queues (`Redis 7 + BullMQ`)**: Pub/sub fanout across API instances, Redis Streams (`Last-Event-ID` SSE replay), urban enrichment job queue (`workers/enrichmentWorker.js`), and CPU-offloaded Turf corridor math (`workers/turfWorker.js` via `worker_threads`).
+- **Geo & Search Engine (`lib/algeriaGeo.js`, `lib/geofence.js`, `lib/urbanPartition.js`, `lib/mvtRoads.js`, `lib/roadMatcher.js`, `lib/resilientGeo.js`)**: Natural Earth Algeria polygon verification, self-hosted OSRM + Vector Tiles readiness with circuit breakers and Redis cache, time-aware exits (`T+5/+10/+20`), probability-ranked Voronoi sectors, and 85% area-intersection clearing.
+- **Multi-Channel Delivery (`lib/delivery/`)**: Adapter interfaces + sandbox mocks (`PushAdapter`, `SmsAdapter`, `CbcAdapter`) with per-device acknowledgements, escalation, and strict drill isolation.
+- **Clients**: Web Ops HUD + Phone/Volunteer/QR pages (`public/`) and Flutter Android/iOS client (`mobile_flutter/`) supporting Arabic RTL + French, coarse topic targeting, full-screen siren alert UI, and offline sighting queue.

@@ -1,0 +1,91 @@
+openapi: 3.0.3
+info:
+  title: Nidaa Aman (نداء أمان) Missing Child Rapid Alert API
+  version: 1.0.0
+servers:
+  - url: http://localhost:3000
+paths:
+  /api/health:
+    get:
+      summary: Liveness probe
+      responses:
+        "200": { description: Service alive }
+  /api/ready:
+    get:
+      summary: Readiness probe (Postgres + Redis)
+      responses:
+        "200": { description: Dependencies healthy }
+        "503": { description: Dependency unavailable }
+  /metrics:
+    get:
+      summary: Prometheus metrics scrape endpoint
+      responses:
+        "200": { description: Prometheus text format }
+  /api/auth/login:
+    post:
+      summary: Authenticate operator/approver with optional TOTP MFA and preapproved workstation binding
+      responses:
+        "200": { description: Access & refresh tokens issued }
+  /api/workstations:
+    get:
+      summary: List preapproved command workstations
+      responses:
+        "200": { description: Workstations list }
+    post:
+      summary: Register workstation (admin MFA required)
+      responses:
+        "201": { description: Workstation registered }
+  /api/alerts:
+    get:
+      summary: List alerts (active only for public; all states for privileged operators)
+      responses:
+        "200": { description: Alerts array }
+    post:
+      summary: Create alert in DRAFT status (async enrichment queued)
+      responses:
+        "201": { description: Draft alert created }
+  /api/alerts/{id}/submit:
+    post:
+      summary: Step 1 approval (DRAFT -> PENDING_APPROVAL)
+      responses:
+        "200": { description: Alert submitted for second-person approval }
+  /api/alerts/{id}/approve:
+    post:
+      summary: Step 2 distinct-person approval & activation (PENDING_APPROVAL -> ACTIVE)
+      responses:
+        "200": { description: Alert activated and broadcast }
+  /api/alerts/{id}/resolve:
+    post:
+      summary: Resolve alert (FOUND_SAFE | CANCELLED | EXPIRED)
+      responses:
+        "200": { description: Alert resolved }
+  /api/alerts/{id}/cap:
+    get:
+      summary: Signed OASIS CAP v1.2 XML (Actual or Exercise)
+      responses:
+        "200": { description: application/xml CAP 1.2 document }
+  /api/alerts/{id}/ack:
+    post:
+      summary: Record device delivery/seen receipt
+      responses:
+        "200": { description: Receipt recorded }
+  /api/alerts/{id}/sightings:
+    post:
+      summary: Submit sanitized, clustered sighting report
+      responses:
+        "201": { description: Sighting recorded }
+  /api/alerts/{id}/volunteer-requests:
+    post:
+      summary: Request volunteer participation (requires volunteer explicit approval)
+      responses:
+        "201": { description: Participation request sent }
+  /api/volunteer-requests/{requestId}/respond:
+    post:
+      summary: Volunteer approves or declines participation request
+      responses:
+        "200": { description: Request status updated }
+  /api/uploads/photo:
+    post:
+      summary: Upload & sanitize child/sighting image (magic bytes + EXIF strip + malware scan)
+      responses:
+        "201": { description: Sanitized object stored }

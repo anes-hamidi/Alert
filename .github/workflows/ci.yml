@@ -1,0 +1,43 @@
+name: CI Security & Test Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  backend-tests-security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+      - run: npm ci
+      - name: Run Unit, Integration & Chaos Tests
+        run: npm test
+      - name: Audit Dependencies
+        run: npm audit --audit-level=high
+      - name: Secret Scan Check
+        run: |
+          if grep -rnE "(BEGIN RSA PRIVATE KEY|AIza[0-9A-Za-z_-]{35}|AKIA[0-9A-Z]{16})" lib/ src/ server.js public/; then
+            echo "Potential hardcoded secret detected!"
+            exit 1
+          fi
+      - name: Build Production Docker Image
+        run: docker build -t nidaa-aman:ci .
+
+  flutter-mobile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Analyze & Test Flutter Client
+        run: |
+          cd mobile_flutter
+          flutter pub get
+          flutter analyze
+          flutter test

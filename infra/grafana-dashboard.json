@@ -1,0 +1,30 @@
+{
+  "title": "Nidaa Aman — Emergency Operations Observability",
+  "schemaVersion": 39,
+  "panels": [
+    {
+      "id": 1,
+      "title": "p95 Time to First Notification (s)",
+      "type": "timeseries",
+      "targets": [{ "expr": "histogram_quantile(0.95, sum(rate(nidaa_time_to_first_notification_seconds_bucket[5m])) by (le))" }]
+    },
+    {
+      "id": 2,
+      "title": "Delivery Success vs Failure by Channel",
+      "type": "timeseries",
+      "targets": [{ "expr": "sum by (channel, status) (rate(nidaa_delivery_total[5m]))" }]
+    },
+    {
+      "id": 3,
+      "title": "Connected SSE Streams",
+      "type": "stat",
+      "targets": [{ "expr": "nidaa_sse_connected_clients" }]
+    },
+    {
+      "id": 4,
+      "title": "Async Enrichment Queue Depth",
+      "type": "stat",
+      "targets": [{ "expr": "nidaa_enrichment_queue_depth" }]
+    }
+  ]
+}

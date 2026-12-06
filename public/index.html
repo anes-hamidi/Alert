@@ -1,0 +1,530 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>نداء أمان — الخريطة التفاعلية الذكية للجزائر فقط</title>
+  <link rel="stylesheet" href="/vendor/maplibre/maplibre-gl.css" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body class="map-shell">
+  <!-- Full-Viewport Interactive Map -->
+  <div id="fullMap"></div>
+
+  <!-- Floating Top HUD Bar -->
+  <header class="hud-topbar">
+    <div class="brand">
+      <div class="brand-badge">!</div>
+      <div>
+        <h1>نداء أمان — خريطة العمليات والإنذار الجغرافي</h1>
+        <p id="connLine">
+          <span id="connDot" class="dot" style="display:inline-block;margin-left:5px;"></span>
+          <span id="connText">جارٍ الاتصال بالبث المباشر...</span>
+        </p>
+      </div>
+    </div>
+
+    <div class="hud-kpis">
+      <div class="hud-stat">
+        <strong id="kpiCoveragePct" style="color:var(--green);">0%</strong>
+        <span>حجم تغطية البحث</span>
+      </div>
+      <div class="hud-stat">
+        <strong id="kpiAreaDone" style="color:var(--blue);">0 كم²</strong>
+        <span id="kpiAreaRem">متبقي 0 كم²</span>
+      </div>
+      <div class="hud-stat">
+        <strong id="kpiInside" style="color:var(--amber);">0</strong>
+        <span>هواتف داخل النطاق</span>
+      </div>
+      <div class="hud-stat">
+        <strong id="kpiActive" style="color:var(--red);">0</strong>
+        <span>إنذارات نشطة</span>
+      </div>
+    </div>
+
+    <div class="topbar-actions">
+      <a href="/volunteer" target="_blank" class="btn btn-sm btn-green">🤝 اشتراك المتطوعين</a>
+      <a href="/poster" target="_blank" class="btn btn-sm btn-amber">🖨️ ملصق QR</a>
+      <button id="cbcGuideBtn" class="btn btn-sm" type="button">🏛️ CBC</button>
+      <a href="/phone" target="_blank" class="btn btn-sm btn-blue">📱 شاشة هاتف ↗</a>
+      <button id="authOpenBtn" class="btn btn-sm" type="button">🔐 دخول / محطة</button>
+      <button id="collapseDrawerBtn" class="btn btn-sm" type="button">✕ إخفاء اللوحة</button>
+    </div>
+  </header>
+
+  <button id="expandDrawerBtn" class="btn btn-amber drawer-toggle-fab" type="button">🧭 فتح لوحة العمليات</button>
+
+  <!-- Floating Real-Time Incoming Report Flash Card -->
+  <div id="liveReportFlash" class="live-report-flash">
+    <div style="display:flex; justify-content:space-between; align-items:center;">
+      <strong style="color:var(--amber); font-size:0.88rem;">⚡ بلاغ مشاهدة لحظي جديد!</strong>
+      <button id="closeFlashBtn" type="button" class="btn btn-sm" style="padding:2px 7px;">✕</button>
+    </div>
+    <div id="flashReportBody" style="font-size:0.8rem; line-height:1.55;"></div>
+    <div style="display:flex; gap:6px; flex-wrap:wrap;">
+      <button id="flashShiftBtn" type="button" class="btn btn-sm btn-danger" style="flex:1;">🎯 نقل نقطة البحث هنا</button>
+      <button id="flashExpandBtn" type="button" class="btn btn-sm btn-amber">➕ توسيع (+3 كم)</button>
+      <button id="flashZoomBtn" type="button" class="btn btn-sm btn-blue">📍 تكبير</button>
+    </div>
+  </div>
+
+  <!-- Floating Right Operations Drawer -->
+  <aside id="hudDrawer" class="hud-drawer">
+    <div class="drawer-tabs">
+      <button class="tab-btn active" data-tab="ops" type="button">🧭 التغطية</button>
+      <button class="tab-btn" data-tab="volunteers" type="button">🤝 المتطوعون <span id="volTabCount" class="badge badge-green" style="padding:1px 5px;font-size:0.65rem;">0</span></button>
+      <button class="tab-btn" data-tab="alert" type="button">🚨 إنذار</button>
+      <button class="tab-btn" data-tab="phone" type="button">📱 الهاتف <span id="phoneTabDot" class="dot" style="display:inline-block;"></span></button>
+    </div>
+
+    <div class="drawer-body">
+      <!-- TAB 1: Search Tracking, Coverage, Remaining Areas & Area Nature -->
+      <div id="tab-ops" class="tab-pane active">
+        <div id="noActiveAlertBox" class="sightings-box" style="text-align:center; padding:14px;">
+          <div style="font-size:1.5rem; margin-bottom:6px;">🗺️</div>
+          <strong>لا يوجد إنذار نشط حالياً</strong>
+          <p style="margin:6px 0 10px; color:var(--muted); font-size:0.78rem; line-height:1.6;">
+            اضغط «إطلاق سيناريو تجريبي فوري» أو انتقل لتبويب «إصدار إنذار» لبدء تتبع مسارات البحث وتغطية القطاعات.
+          </p>
+          <button id="quickStartOpsBtn" type="button" class="btn btn-amber btn-sm" style="width:100%;">⚡ إطلاق سيناريو بحث تجريبي فوري</button>
+        </div>
+
+        <div id="activeOpsPanel" style="display:none; flex-direction:column; gap:10px;">
+          <!-- Active Alert Switcher & Commander Decision Bar -->
+          <div class="alert-item" style="margin:0;">
+            <select id="opsAlertSelector" class="btn btn-sm" style="width:100%; background:var(--bg); display:none; margin-bottom:4px;"></select>
+            <div class="alert-header">
+              <div>
+                <strong id="opsChildTitle">—</strong>
+                <div id="opsMeta" style="font-size:0.76rem; color:var(--muted);">—</div>
+              </div>
+              <span id="opsStatusBadge" class="badge badge-red">نشط</span>
+            </div>
+
+            <!-- Two-Person Approval State Machine Controls -->
+            <div id="opsApprovalBar" style="display:none; gap:6px; flex-wrap:wrap; padding:6px 8px; border-radius:8px; background:rgba(245,158,11,0.12); border:1px solid rgba(245,158,11,0.4);">
+              <button id="opsSubmitApprovalBtn" type="button" class="btn btn-sm btn-amber" style="flex:1;">📤 إرسال للاعتماد (خطوة 1)</button>
+              <button id="opsApproveActivateBtn" type="button" class="btn btn-sm btn-green" style="flex:1;">✅ اعتماد وتفعيل (خطوة 2)</button>
+            </div>
+
+            <!-- Rapid Radius Decisions -->
+            <div style="display:flex; gap:5px; flex-wrap:wrap; align-items:center;">
+              <span style="font-size:0.73rem; color:var(--muted);">نطاق البحث:</span>
+              <button type="button" class="btn btn-sm" data-set-radius="2">2 كم</button>
+              <button type="button" class="btn btn-sm" data-set-radius="5">5 كم</button>
+              <button type="button" class="btn btn-sm" data-set-radius="10">10 كم</button>
+              <button id="opsExpandBtn" type="button" class="btn btn-sm btn-amber">➕ +3 كم</button>
+            </div>
+
+            <div class="alert-actions">
+              <button id="opsRepartitionBtn" type="button" class="btn btn-sm">🧠 تحليل عمراني</button>
+              <button id="opsToggleEditBtn" type="button" class="btn btn-sm">✏️ تعديل المعطيات</button>
+              <button id="opsCapBtn" type="button" class="btn btn-sm btn-blue">📄 CAP XML</button>
+              <button id="opsResolveBtn" type="button" class="btn btn-sm btn-green">✓ تم العثور عليه</button>
+            </div>
+
+            <!-- Inline Quick Edit Form for Commander -->
+            <form id="commanderEditForm" class="form-grid" style="display:none; margin-top:6px; border-top:1px dashed var(--border); padding-top:8px;">
+              <div class="field full">
+                <label for="cmdEditArea">تحديث آخر موقع / منطقة</label>
+                <input id="cmdEditArea" type="text" />
+              </div>
+              <div class="field full">
+                <label for="cmdEditClothing">تحديث الملابس / الأوصاف</label>
+                <input id="cmdEditClothing" type="text" />
+              </div>
+              <div class="field full">
+                <button type="submit" class="btn btn-sm btn-green" style="width:100%;">✓ حفظ وتحديث الإنذار فوراً</button>
+              </div>
+            </form>
+
+            <div id="opsPartitionBadge" style="font-size:0.72rem; color:var(--blue);"></div>
+          </div>
+
+          <!-- Real-Time Incoming Sightings & Instant Shift Controls -->
+          <div id="opsSightingsContainer" class="sightings-box" style="display:flex; flex-direction:column; gap:6px;"></div>
+
+          <!-- 3-Tier Extracted Road Network Stats & Filters -->
+          <div id="roadStatsBox" class="sightings-box" style="display:flex; flex-direction:column; gap:6px;">
+            <div style="display:flex; justify-content:space-between; align-items:center;">
+              <strong>🕸️ شبكة الطرق المستخرجة بالكامل</strong>
+              <span id="roadStatsTotalBadge" class="badge badge-blue">0 مقطع</span>
+            </div>
+            <div id="roadTierControls" style="display:flex; flex-direction:column; gap:5px; font-size:0.76rem;">
+              <label style="display:flex; justify-content:space-between; align-items:center; cursor:pointer; padding:4px 7px; border-radius:7px; background:rgba(8,13,23,0.6); border:1px solid var(--border); border-right:3px solid #38bdf8;">
+                <span style="display:flex; align-items:center; gap:6px;">
+                  <input type="checkbox" data-road-tier="public" checked />
+                  <span>🛣️ الطرق العامة والوطنية</span>
+                </span>
+                <span id="roadStatPublic" style="color:var(--muted);">0 • 0 كم</span>
+              </label>
+              <label style="display:flex; justify-content:space-between; align-items:center; cursor:pointer; padding:4px 7px; border-radius:7px; background:rgba(8,13,23,0.6); border:1px solid var(--border); border-right:3px solid #a78bfa;">
+                <span style="display:flex; align-items:center; gap:6px;">
+                  <input type="checkbox" data-road-tier="branch" checked />
+                  <span>🔀 الطرق الفرعية</span>
+                </span>
+                <span id="roadStatBranch" style="color:var(--muted);">0 • 0 كم</span>
+              </label>
+              <label style="display:flex; justify-content:space-between; align-items:center; cursor:pointer; padding:4px 7px; border-radius:7px; background:rgba(8,13,23,0.6); border:1px solid var(--border); border-right:3px solid #fbbf24;">
+                <span style="display:flex; align-items:center; gap:6px;">
+                  <input type="checkbox" data-road-tier="residential" checked />
+                  <span>🏘️ طرق المجمعات السكنية والأزقة</span>
+                </span>
+                <span id="roadStatResidential" style="color:var(--muted);">0 • 0 كم</span>
+              </label>
+            </div>
+          </div>
+
+          <!-- Nearest Exploitable Roads Around Epicenter -->
+          <div id="nearestRoadsBox" class="sightings-box" style="display:flex; flex-direction:column; gap:6px;">
+            <div style="display:flex; justify-content:space-between; align-items:center;">
+              <strong>🛣️ أقرب الطرق لنقطة البحث (جاهزة للاستغلال)</strong>
+              <span id="nearestRoadsCount" class="badge badge-muted">0</span>
+            </div>
+            <div id="nearestRoadsList" style="display:flex; flex-direction:column; gap:5px; max-height:145px; overflow-y:auto;"></div>
+          </div>
+
+          <!-- Perimeter Exits & Chokepoints Control -->
+          <div class="sightings-box" style="display:flex; flex-direction:column; gap:6px;">
+            <div style="display:flex; justify-content:space-between; align-items:center;">
+              <strong>🚧 مخارج منطقة البحث (<span id="exitsSummaryBadge">0</span>)</strong>
+              <span style="font-size:0.72rem; color:var(--muted);">انقر لتأمين أو فتح المخرج</span>
+            </div>
+            <div id="opsExitsList" style="display:flex; flex-direction:column; gap:5px; max-height:175px; overflow-y:auto;"></div>
+          </div>
+
+          <!-- Coverage Progress -->
+          <div class="sightings-box">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+              <strong>📊 حجم التغطية في البحث</strong>
+              <strong id="opsCoverageBadge" style="color:var(--green);">0%</strong>
+            </div>
+            <div class="progress-track">
+              <div id="opsCoverageBar" class="progress-fill"></div>
+            </div>
+            <div id="opsCoverageNumbers" style="display:flex; justify-content:space-between; margin-top:6px; font-size:0.75rem; color:var(--muted);">
+              <span>ممسوحة: 0 كم²</span>
+              <span>متبقية: 0 كم²</span>
+              <span>المسارات: 0 كم</span>
+            </div>
+          </div>
+
+          <!-- Track Tracing Controls -->
+          <div class="sightings-box" style="display:flex; flex-direction:column; gap:7px;">
+            <strong>🧭 تتبع مسارات فرق البحث</strong>
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+              <button id="toggleLivePatrolBtn" type="button" class="btn btn-sm btn-green" style="flex:1;">▶ محاكاة حركة فرق البحث</button>
+              <button id="drawTrackModeBtn" type="button" class="btn btn-sm btn-blue">✏️ رسم مسار</button>
+              <button id="clearTracksBtn" type="button" class="btn btn-sm">🗑️ تصفير</button>
+            </div>
+            <div id="drawTrackActions" style="display:none; gap:6px; align-items:center;">
+              <span id="draftTrackCount" style="font-size:0.75rem; color:#fde047;">0 نقاط</span>
+              <button id="saveDraftTrackBtn" type="button" class="btn btn-sm btn-amber" style="flex:1;">✓ حفظ المسار على الخريطة</button>
+              <button id="cancelDraftTrackBtn" type="button" class="btn btn-sm">إلغاء</button>
+            </div>
+          </div>
+
+          <!-- Area Nature / Terrain Breakdown -->
+          <div class="sightings-box" style="display:flex; flex-direction:column; gap:6px;">
+            <div style="display:flex; justify-content:space-between; align-items:center;">
+              <strong>⛰️ طبيعة المنطقة وتوزيع التضاريس</strong>
+              <button id="toggleTerrainBtn" type="button" class="btn btn-sm" style="padding:3px 7px; font-size:0.72rem;">🎨 تلوين التضاريس</button>
+            </div>
+            <div id="terrainBreakdownList" style="display:flex; flex-wrap:wrap; gap:5px;"></div>
+          </div>
+
+          <!-- Remaining Uncovered Areas -->
+          <div style="display:flex; justify-content:space-between; align-items:center;">
+            <strong style="font-size:0.86rem;">⚠️ الأماكن المتبقية لتغطيتها (<span id="remSectorsCount">0</span>)</strong>
+            <span style="font-size:0.72rem; color:var(--muted);">انقر للتركيز على القطاع</span>
+          </div>
+          <div id="remainingSectorsList" style="display:flex; flex-direction:column; gap:7px;"></div>
+        </div>
+      </div>
+
+      <!-- TAB 2: Volunteers List, Real GPS Location & Quick Call -->
+      <div id="tab-volunteers" class="tab-pane">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+          <strong>🤝 قائمة المتطوعين والموقع الفعلي</strong>
+          <a href="/volunteer" target="_blank" class="btn btn-sm btn-green">+ تسجيل</a>
+        </div>
+
+        <div style="display:flex; gap:6px; flex-wrap:wrap;">
+          <button id="locateMyGpsBtn" type="button" class="btn btn-sm btn-blue" style="flex:1;">📡 موقعي الفعلي (GPS)</button>
+          <button id="toggleQuickAddVolBtn" type="button" class="btn btn-sm btn-amber">➕ إضافة متطوع سريع</button>
+        </div>
+
+        <form id="quickVolForm" class="sightings-box form-grid" style="display:none;">
+          <div class="field full">
+            <label for="qVolName">الاسم</label>
+            <input id="qVolName" type="text" placeholder="مثال: كريم بن صالح" required />
+          </div>
+          <div class="field">
+            <label for="qVolContact">رقم الهاتف</label>
+            <input id="qVolContact" type="text" placeholder="0550123456" required />
+          </div>
+          <div class="field">
+            <label for="qVolRole">الدور</label>
+            <select id="qVolRole">
+              <option value="search_volunteer">متطوع بحث</option>
+              <option value="resident">مواطن في الحي</option>
+              <option value="partner_org">جمعية شريكة</option>
+            </select>
+          </div>
+          <div class="field full" style="display:flex; flex-direction:row; gap:6px;">
+            <button id="qVolUseGpsBtn" type="button" class="btn btn-sm btn-blue" style="flex:1;">📍 التقاط GPS</button>
+            <button type="submit" class="btn btn-sm btn-green" style="flex:1;">✓ حفظ المتطوع</button>
+          </div>
+        </form>
+
+        <div id="volunteersHudList" style="display:flex; flex-direction:column; gap:8px;"></div>
+      </div>
+
+      <!-- TAB 3: Create Alert Form -->
+      <div id="tab-alert" class="tab-pane">
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <strong>🚨 إصدار إنذار اختفاء سريع</strong>
+          <button id="fillDemoBtn" class="btn btn-sm btn-amber" type="button">⚡ تعبئة تجريبية</button>
+        </div>
+
+        <form id="alertForm" class="form-grid">
+          <div class="field full">
+            <label for="childName">اسم الطفل المفقود</label>
+            <input id="childName" name="childName" type="text" placeholder="مثال: آدم بن علي" required />
+          </div>
+
+          <div class="field">
+            <label for="age">العمر (سنوات)</label>
+            <input id="age" name="age" type="number" min="0" max="18" value="7" required />
+          </div>
+
+          <div class="field">
+            <label for="contactPhone">رقم الطوارئ</label>
+            <input id="contactPhone" name="contactPhone" type="text" value="104" required />
+          </div>
+
+          <div class="field full">
+            <label for="clothing">ملابس الطفل</label>
+            <input id="clothing" name="clothing" type="text" placeholder="مثال: سترة حمراء، حذاء أبيض" />
+          </div>
+
+          <div class="field full">
+            <label for="areaName">آخر منطقة شوهد فيها</label>
+            <input id="areaName" name="areaName" type="text" value="وسط المدينة - ساحة أول ماي" />
+          </div>
+
+          <div class="field full">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+              <label for="radiusInput">نطاق الإنذار الجغرافي: <strong id="radiusValue">5</strong> كم</label>
+              <button id="suggestRadiusBtn" type="button" class="btn btn-sm" style="padding:2px 7px; font-size:0.72rem;">📏 حساب تلقائي حسب العمر</button>
+            </div>
+            <div id="radiusPolicyHint" style="font-size:0.71rem; color:var(--muted); margin-bottom:3px;">الحد الأقصى القياسي للواجهة 25 كم (الحد الصارم 50 كم).</div>
+            <div class="range-row">
+              <input id="radiusInput" name="radiusKm" type="range" min="1" max="25" step="0.5" value="5" />
+            </div>
+          </div>
+
+          <details class="advanced-box">
+            <summary>⚙️ تفاصيل إضافية وإحداثيات</summary>
+            <div class="form-grid" style="margin-top:8px;">
+              <div class="field">
+                <label for="gender">الجنس</label>
+                <select id="gender" name="gender">
+                  <option value="male">ذكر</option>
+                  <option value="female">أنثى</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="urgency">مستوى الإنذار</label>
+                <select id="urgency" name="urgency">
+                  <option value="CRITICAL">حرج (صوت شامل)</option>
+                  <option value="HIGH">عاجل</option>
+                </select>
+              </div>
+              <div class="field full">
+                <label for="description">الأوصاف والعلامات</label>
+                <textarea id="description" name="description" rows="2"></textarea>
+              </div>
+              <div class="field full">
+                <label for="photoInput">صورة الطفل</label>
+                <input id="photoInput" type="file" accept="image/*" />
+              </div>
+              <div class="field">
+                <label for="latInput">خط العرض</label>
+                <input id="latInput" name="lat" type="number" step="0.0001" value="36.7538" required />
+              </div>
+              <div class="field">
+                <label for="lonInput">خط الطول</label>
+                <input id="lonInput" name="lon" type="number" step="0.0001" value="3.0588" required />
+              </div>
+            </div>
+          </details>
+
+          <div class="field full">
+            <label style="display:flex; align-items:center; gap:8px; cursor:pointer; color:var(--amber); font-size:0.8rem;">
+              <input id="isDrillInput" type="checkbox" style="width:auto;" />
+              <span>🧪 تمرين تجريبي للمتطوعين (Pilot Drill)</span>
+            </label>
+          </div>
+
+          <div class="field full">
+            <button type="submit" class="btn btn-danger" style="width:100%; padding:10px;">
+              📡 إطلاق الإنذار وتفعيل البحث على الخريطة
+            </button>
+          </div>
+        </form>
+      </div>
+
+      <!-- TAB 3: Integrated Smartphone Simulator -->
+      <div id="tab-phone" class="tab-pane">
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <strong>📱 محاكي الهاتف المدمج</strong>
+          <span id="phoneGeoBadge" class="badge badge-muted">جاهز</span>
+        </div>
+
+        <div style="display:flex; gap:6px; flex-wrap:wrap;">
+          <button id="armAudioBtn" type="button" class="btn btn-sm btn-green" style="flex:1;">🔊 تفعيل الصوت</button>
+          <button id="moveInsideBtn" type="button" class="btn btn-sm btn-amber">داخل النطاق</button>
+          <button id="moveOutsideBtn" type="button" class="btn btn-sm">خارج النطاق</button>
+        </div>
+
+        <select id="simDeviceSelect" class="btn btn-sm" style="width:100%; background:var(--bg); justify-content:flex-start;"></select>
+
+        <div class="phone-frame" style="max-width:100%;">
+          <div class="phone-notch"></div>
+          <div class="phone-statusbar">
+            <span id="phoneTime">18:00</span>
+            <span>5G • GPS نشط</span>
+          </div>
+          <div id="phoneScreen" class="phone-screen" style="min-height:390px;"></div>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <!-- Floating Bottom-Left Map Dock -->
+  <div class="hud-bottom-dock">
+    <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
+      <button id="modeEpicenterBtn" type="button" class="btn btn-sm btn-amber">📍 تحديد الاختفاء</button>
+      <button id="modeTrackBtn" type="button" class="btn btn-sm">✏️ رسم مسار بحث</button>
+      <button id="modePhoneBtn" type="button" class="btn btn-sm">📱 تحريك الهاتف</button>
+      <button id="toggleSectorsBtn" type="button" class="btn btn-sm btn-green">▦ قطاعات البحث</button>
+      <button id="toggleExitsBtn" type="button" class="btn btn-sm btn-amber">🚧 المخارج</button>
+      <button id="toggleBaseMapBtn" type="button" class="btn btn-sm btn-blue">🛰️ ساتيلايت + طرق</button>
+      <button id="toggle3DBtn" type="button" class="btn btn-sm">🧭 3D</button>
+      <button id="dockGpsBtn" type="button" class="btn btn-sm btn-blue">📡 موقعي الفعلي</button>
+      <select id="cityPreset" class="btn btn-sm" style="background:var(--bg); max-width:170px;">
+        <option value="36.7538,3.0588,16 - الجزائر العاصمة">16 - الجزائر العاصمة</option>
+      </select>
+      <button id="zoomInBtn" type="button" class="btn btn-sm">+</button>
+      <button id="zoomOutBtn" type="button" class="btn btn-sm">−</button>
+    </div>
+
+    <div class="map-legend">
+      <span class="legend-item"><span class="legend-dot" style="background:var(--green);"></span> ممر التغطية الحقيقي</span>
+      <span class="legend-item"><span class="legend-dot" style="background:var(--red);"></span> قطاعات متبقية</span>
+      <span class="legend-item"><span class="legend-dot" style="background:#22d3ee;"></span> مسار مطابق للطرق</span>
+      <span class="legend-item"><span class="legend-dot" style="background:#f59e0b;"></span> مخرج مفتوح 🚧</span>
+      <span class="legend-item"><span class="legend-dot" style="background:#10b981;"></span> مخرج مؤمّن 🛡️</span>
+    </div>
+  </div>
+
+  <!-- Operator / Approver & Preapproved Workstation Auth Modal -->
+  <div id="authModal" class="modal-backdrop">
+    <div class="modal-box" style="max-width:440px;">
+      <div class="card-title">
+        <span>🔐 دخول غرفة العمليات ومحطة العمل المعتمدة</span>
+        <button id="closeAuthModal" type="button" class="btn btn-sm">إغلاق ✕</button>
+      </div>
+      <div id="authCurrentStatus" class="sightings-box" style="font-size:0.8rem; margin-bottom:10px;">غير مسجل الدخول</div>
+      <form id="authLoginForm" class="form-grid">
+        <div class="field full">
+          <label for="authEmail">البريد الإلكتروني للمسؤول / المُعتمد</label>
+          <input id="authEmail" type="email" placeholder="operator@nidaa.dz" required />
+        </div>
+        <div class="field full">
+          <label for="authPassword">كلمة المرور</label>
+          <input id="authPassword" type="password" required />
+        </div>
+        <div class="field">
+          <label for="authWorkstationId">معرّف المحطة المعتمدة</label>
+          <input id="authWorkstationId" type="text" placeholder="WS-ALGIERS-HQ" />
+        </div>
+        <div class="field">
+          <label for="authTotpCode">رمز TOTP (6 أرقام)</label>
+          <input id="authTotpCode" type="text" inputmode="numeric" maxlength="6" placeholder="123456" />
+        </div>
+        <div class="field full">
+          <label for="authWorkstationSecret">مفتاح المحطة (اختياري عند الربط)</label>
+          <input id="authWorkstationSecret" type="password" placeholder="x-workstation-secret" />
+        </div>
+        <div class="field full" style="display:flex; gap:6px;">
+          <button type="submit" class="btn btn-green" style="flex:1;">✓ تسجيل الدخول</button>
+          <button id="authLogoutBtn" type="button" class="btn btn-danger">خروج</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- CAP 1.2 XML Modal -->
+  <div id="capModal" class="modal-backdrop">
+    <div class="modal-box">
+      <div class="card-title">
+        <span>📡 رسالة بروتوكول الطوارئ القياسي OASIS CAP v1.2 (لربط شبكات المحمول CBC)</span>
+        <button id="closeCapModal" type="button" class="btn btn-sm">إغلاق ✕</button>
+      </div>
+      <pre id="capXmlContent" class="xml-preview"></pre>
+    </div>
+  </div>
+
+  <!-- CBC Permits Modal -->
+  <div id="cbcModal" class="modal-backdrop">
+    <div class="modal-box" style="max-height:85vh; overflow-y:auto;">
+      <div class="card-title">
+        <span>🏛️ دليل التصاريح والمتطلبات للربط مع بوابة CBC ومشغلي الاتصالات</span>
+        <button id="closeCbcModal" type="button" class="btn btn-sm">إغلاق ✕</button>
+      </div>
+      <div style="font-size:0.86rem; line-height:1.7; display:flex; flex-direction:column; gap:10px;">
+        <div class="sightings-box">
+          <strong style="color:var(--amber);">1. الإطار القانوني والتصاريح الرسمية</strong>
+          <ul style="margin:6px 0 0; padding-right:18px;">
+            <li><strong>الجهة المخوّلة (CBE Owner):</strong> شراكة مع جهة رسمية مخولة (وزارة الداخلية، الحماية المدنية، الأمن الوطني، أو آلية حماية الطفولة).</li>
+            <li><strong>ترخيص هيئة تنظيم الاتصالات:</strong> قرار تنظيمي يلزم المشغلين بفتح قناة البث الخلوي للطوارئ.</li>
+          </ul>
+        </div>
+        <div class="sightings-box">
+          <strong style="color:var(--blue);">2. المتطلبات التقنية والأمنية (CAP 1.2 + 3GPP TS 23.041)</strong>
+          <ul style="margin:6px 0 0; padding-right:18px;">
+            <li>إرسال البلاغات بصيغة OASIS CAP v1.2 عبر نفق IPsec VPN ومصادقة Mutual TLS + PKI.</li>
+            <li>اختبارات معملية ثم اختبارات ميدانية محدودة (Sandbox Cells) قبل الإطلاق الوطني.</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+  <script src="/vendor/turf/turf.min.js"></script>
+  <script src="/audio.js"></script>
+  <script type="module">
+    import * as maplibregl from '/vendor/maplibre/maplibre-gl.mjs';
+    const gl = maplibregl.default || maplibregl;
+    if (typeof gl.setWorkerUrl === 'function') {
+      gl.setWorkerUrl('/vendor/maplibre/maplibre-gl-worker.mjs');
+    }
+    window.maplibregl = gl;
+    const loadScript = (src) =>
+      new Promise((resolve, reject) => {
+        const s = document.createElement('script');
+        s.src = src;
+        s.onload = resolve;
+        s.onerror = reject;
+        document.body.appendChild(s);
+      });
+    await loadScript('/map.js');
+    await loadScript('/app.js');
+  </script>
+</body>
+</html>

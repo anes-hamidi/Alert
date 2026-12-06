@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ملصق نشر QR للتطوع — نداء أمان</title>
+  <link rel="stylesheet" href="/styles.css" />
+  <style>
+    .poster-workspace {
+      max-width: 1180px;
+      margin: 20px auto;
+      padding: 0 16px 32px;
+      display: grid;
+      grid-template-columns: 360px 1fr;
+      gap: 20px;
+      align-items: start;
+    }
+
+    @media (max-width: 900px) {
+      .poster-workspace {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .poster-sheet {
+      background: linear-gradient(160deg, #0f172a 0%, #172542 52%, #0b111e 100%);
+      border: 2px solid rgba(245, 158, 11, 0.55);
+      border-radius: 22px;
+      padding: 28px 26px;
+      color: #f8fafc;
+      box-shadow: 0 24px 50px rgba(0, 0, 0, 0.55);
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+      max-width: 560px;
+      width: 100%;
+      margin: 0 auto;
+      position: relative;
+      overflow: hidden;
+    }
+
+    .poster-top-ribbon {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      background: linear-gradient(90deg, #dc2626, #ea580c);
+      padding: 10px 16px;
+      border-radius: 12px;
+      font-weight: 800;
+      font-size: 0.95rem;
+    }
+
+    .poster-hero {
+      text-align: center;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .poster-hero h2 {
+      margin: 0;
+      font-size: 1.7rem;
+      line-height: 1.35;
+      color: #fff;
+    }
+
+    .poster-hero p {
+      margin: 0;
+      color: #cbd5e1;
+      font-size: 0.95rem;
+      line-height: 1.6;
+    }
+
+    .poster-qr-frame {
+      background: #ffffff;
+      border-radius: 18px;
+      padding: 18px;
+      width: fit-content;
+      margin: 4px auto;
+      text-align: center;
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.35);
+      border: 4px solid #f59e0b;
+    }
+
+    .poster-qr-frame img {
+      display: block;
+      width: 220px;
+      height: 220px;
+      margin: 0 auto;
+    }
+
+    .poster-qr-caption {
+      margin-top: 8px;
+      color: #0f172a;
+      font-weight: 800;
+      font-size: 0.9rem;
+    }
+
+    .poster-steps {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 10px;
+    }
+
+    .poster-step {
+      background: rgba(15, 23, 42, 0.78);
+      border: 1px solid #334155;
+      border-radius: 12px;
+      padding: 12px 10px;
+      text-align: center;
+      font-size: 0.8rem;
+      line-height: 1.5;
+    }
+
+    .poster-step-num {
+      width: 26px;
+      height: 26px;
+      border-radius: 50%;
+      background: var(--amber);
+      color: #0b111e;
+      font-weight: 900;
+      display: grid;
+      place-items: center;
+      margin: 0 auto 6px;
+    }
+
+    .poster-footer {
+      border-top: 1px dashed rgba(148, 163, 184, 0.35);
+      padding-top: 12px;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.8rem;
+      color: #cbd5e1;
+    }
+
+    @media print {
+      body {
+        background: #fff !important;
+        padding: 0;
+      }
+      .no-print {
+        display: none !important;
+      }
+      .poster-workspace {
+        display: block;
+        margin: 0;
+        padding: 0;
+      }
+      .poster-sheet {
+        box-shadow: none;
+        max-width: 100%;
+        border: 2px solid #0f172a;
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
+      }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar no-print">
+    <div class="brand">
+      <div class="brand-badge">QR</div>
+      <div>
+        <h1>مولّد بطاقة وملصق نشر التطوع (QR Code)</h1>
+        <p>بطاقة جاهزة للطباعة أو النشر الرقمي لدعوة سكان الحي والمتطوعين للاشتراك في النسخة التجريبية</p>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <a href="/" class="btn btn-sm">← غرفة العمليات</a>
+      <a href="/volunteer" class="btn btn-sm btn-green">🤝 صفحة التسجيل</a>
+    </div>
+  </header>
+
+  <main class="poster-workspace">
+    <section class="card no-print">
+      <div class="card-title">
+        <span>🎨 تخصيص بطاقة الملصق</span>
+        <span class="badge badge-amber">جاهز للنشر</span>
+      </div>
+
+      <div class="field">
+        <label for="qrTargetInput">رابط التسجيل داخل رمز QR (ضع رابط HTTPS العام عند النشر)</label>
+        <input id="qrTargetInput" type="url" dir="ltr" style="text-align:left;" />
+      </div>
+
+      <div class="field">
+        <label for="posterHeadlineInput">العنوان الرئيسي للملصق</label>
+        <input id="posterHeadlineInput" type="text" value="كن سبباً في عودة طفل لأسرته" />
+      </div>
+
+      <div class="field">
+        <label for="posterAreaInput">المنطقة / الحي المستهدف</label>
+        <input id="posterAreaInput" type="text" value="النسخة التجريبية — وسط المدينة والمناطق المجاورة" />
+      </div>
+
+      <div class="field">
+        <label for="posterHotlineInput">رقم الطوارئ الرسمي</label>
+        <input id="posterHotlineInput" type="text" value="104" />
+      </div>
+
+      <div style="display:flex; flex-direction:column; gap:8px; margin-top:6px;">
+        <button id="downloadPngBtn" type="button" class="btn btn-green">⬇️ تحميل الملصق كصورة PNG للنشر</button>
+        <button id="printPosterBtn" type="button" class="btn btn-amber">🖨️ طباعة الملصق (A4)</button>
+        <a id="downloadSvgLink" download="volunteer-qr.svg" class="btn btn-blue">📐 تحميل رمز QR بصيغة SVG</a>
+      </div>
+    </section>
+
+    <section>
+      <div class="poster-sheet" id="posterSheet">
+        <div class="poster-top-ribbon">
+          <span>🚨 منظومة نداء أمان — إنذار الأطفال المفقودين</span>
+          <span style="background:rgba(0,0,0,0.28); padding:3px 10px; border-radius:999px; font-size:0.78rem;">نسخة تجريبية</span>
+        </div>
+
+        <div class="poster-hero">
+          <h2 id="previewHeadline">كن سبباً في عودة طفل لأسرته</h2>
+          <p id="previewArea">النسخة التجريبية — وسط المدينة والمناطق المجاورة</p>
+        </div>
+
+        <div class="poster-qr-frame">
+          <img id="qrPreviewImg" alt="رمز QR للاشتراك التطوعي" />
+          <div class="poster-qr-caption">امسح الرمز بكاميرا هاتفك للاشتراك الفوري</div>
+        </div>
+
+        <div class="poster-steps">
+          <div class="poster-step">
+            <div class="poster-step-num">1</div>
+            <strong>امسح الرمز</strong><br />
+            افتح صفحة التطوع المباشر من هاتفك في ثوانٍ
+          </div>
+          <div class="poster-step">
+            <div class="poster-step-num">2</div>
+            <strong>حدد منطقتك</strong><br />
+            فعّل التنبيهات الجغرافية لنطاق حيك فقط
+          </div>
+          <div class="poster-step">
+            <div class="poster-step-num">3</div>
+            <strong>ساعد في البحث</strong><br />
+            استقبل الإنذار الفوري وأبلغ عن أي مشاهدة
+          </div>
+        </div>
+
+        <div class="poster-footer">
+          <span>🔒 الخصوصية محفوظة • إيقاف الاشتراك متاح بأي وقت</span>
+          <strong style="color:#fde68a;">📞 طوارئ: <span id="previewHotline">104</span></strong>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast"></div>
+  <script src="/poster.js"></script>
+</body>
+</html>
