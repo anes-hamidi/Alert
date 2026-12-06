@@ -50,6 +50,7 @@ const { DeliveryCoordinator } = require('../lib/delivery/coordinator');
 const { buildTopicsForAlert, quantizeCoarseLocation } = require('../lib/targeting');
 const { createEnrichmentSystem } = require('../workers/enrichmentWorker');
 const { runCorridorWorker } = require('../workers/turfWorker');
+const pythonPerimeterEngine = require('../services/pythonPerimeterEngine');
 const {
   generateTotpSecret,
   verifyTotpCode,
@@ -95,8 +96,33 @@ const {
   deviceLocationSchema
 } = require('../lib/validation');
 
-async function resolveUrbanPartitionSeeds(lat, lon, radiusKm) {
+async function resolveUrbanPartitionSeeds(lat, lon, radiusKm, options = {}) {
   const elements = await fetchOsmUrbanContext(lat, lon, radiusKm);
+
+  // External Python search perimeter engine: age/speed based perimeter + road tracking + geographic division.
+  let pythonPerimeter = null;
+  let pythonRoadIntersections = null;
+  let pythonSegments = null;
+  try {
+    const pythonRoads = elements?._roadNetworkGeoJSON?.features || [];
+    const pipeline = await pythonPerimeterEngine.runPerimeterPipeline({
+      ageYears: Number(options.ageYears ?? 0) || 0,
+      avgSpeedMpm: Number(options.avgSpeedMpm ?? 70) || 70,
+      minutesElapsed: Number(options.minutesElapsed ?? 30) || 30,
+      epicentre: { lat, lon },
+      transportMode: 'foot',
+      roads: pythonRoads
+    });
+    pythonPerimeter = pipeline;
+    pythonRoadIntersections = pipeline;
+    pythonSegments = pipeline.geographicSegments;
+  } catch (err) {
+    // External Python perimeter engine unavailable -> keep legacy behavior.
+    pythonPerimeter = null;
+    pythonRoadIntersections = null;
+    pythonSegments = null;
+  }
+
   if (
     elements &&
     (elements.length > 0 ||
@@ -109,7 +135,10 @@ async function resolveUrbanPartitionSeeds(lat, lon, radiusKm) {
       nearestRoads: Array.isArray(elements._nearestRoads) ? elements._nearestRoads : [],
       roadNetworkGeoJSON: elements._roadNetworkGeoJSON || { type: 'FeatureCollection', features: [] },
       roadStats: elements._roadStats || null,
-      partitionSource: 'osm_roads'
+      partitionSource: 'osm_roads',
+      pythonPerimeter,
+      pythonRoadIntersections,
+      pythonSegments
     };
   }
   return {
@@ -118,7 +147,10 @@ async function resolveUrbanPartitionSeeds(lat, lon, radiusKm) {
     nearestRoads: [],
     roadNetworkGeoJSON: { type: 'FeatureCollection', features: [] },
     roadStats: null,
-    partitionSource: 'urban_arterial'
+    partitionSource: 'urban_arterial',
+    pythonPerimeter,
+    pythonRoadIntersections,
+    pythonSegments
   };
 }
 
@@ -1017,7 +1049,10 @@ async function createApp(overrides = {}) {
       exits: urbanMeta.exits,
       nearestRoads: urbanMeta.nearestRoads,
       roadNetworkGeoJSON: urbanMeta.roadNetworkGeoJSON,
-      roadStats: urbanMeta.roadStats
+      roadStats: urbanMeta.roadStats,
+      pythonPerimeter: urbanMeta.pythonPerimeter || null,
+      pythonRoadIntersections: urbanMeta.pythonRoadIntersections || null,
+      pythonSegments: urbanMeta.pythonSegments ?? null
     });
   });
 
