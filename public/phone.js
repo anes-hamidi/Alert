@@ -281,6 +281,8 @@
   es.addEventListener('alert_resolved', (e) => {
     const { alert } = JSON.parse(e.data);
     activeAlerts = activeAlerts.map((a) => (a.id === alert.id ? alert : a));
+    // End-of-alert guarantee: when the alert is resolved / cancelled / expired the siren must stop immediately.
+    siren.stop();
     render();
   });
   es.addEventListener('devices_updated', (e) => {

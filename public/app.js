@@ -21,7 +21,18 @@
         headers['x-workstation-secret'] = sess.workstationSecret;
       }
     }
-    return nativeFetch(url, { ...opts, headers });
+    return nativeFetch(url, { ...opts, headers }).then(async (res) => {
+      if (res.status === 401) {
+        // Alert launch / ops actions require an authenticated manager (JWT + MFA + preapproved workstation).
+        try { localStorage.removeItem('nidaaSession'); } catch (e) { /* noop */ }
+        const authModalEl = document.getElementById('authModal');
+        if (authModalEl) authModalEl.classList.add('open');
+        if (typeof showToast === 'function') {
+          showToast('⚠️ يتطلب تنفيذ هذا الإجراء مصادقة مدير (JWT + MFA) عبر محطة عمل معتمدة');
+        }
+      }
+      return res;
+    });
   }
 
   const siren = new window.EmergencySiren();
@@ -1692,6 +1703,8 @@
     es.addEventListener('alert_resolved', (e) => {
       const { alert } = JSON.parse(e.data);
       state.alerts = state.alerts.map((a) => (a.id === alert.id ? alert : a));
+      // End-of-alert guarantee: stop the operational siren the moment the alert is closed.
+      siren.stop();
       refreshAll();
     });
 
