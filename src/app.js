@@ -99,28 +99,61 @@ const {
 async function resolveUrbanPartitionSeeds(lat, lon, radiusKm, options = {}) {
   const elements = await fetchOsmUrbanContext(lat, lon, radiusKm);
 
-  // External Python search perimeter engine: age/speed based perimeter + road tracking + geographic division.
+  // External Python search perimeter engine v2: age/speed based perimeter,
+  // radius override matching the alert, boundary crossings, balanced sectors
+  // and clipped road statistics -- all in a single Python process.
   let pythonPerimeter = null;
   let pythonRoadIntersections = null;
   let pythonSegments = null;
+  let engineSeeds = null;
+  let engineExits = null;
+  let engineRoadStats = null;
   try {
     const pythonRoads = elements?._roadNetworkGeoJSON?.features || [];
+    const ageYears = Number(options.ageYears ?? 7);
+    const minutesElapsed = Number(options.minutesElapsed ?? 30);
+    const avgSpeedMpm = Number(options.avgSpeedMpm);
     const pipeline = await pythonPerimeterEngine.runPerimeterPipeline({
-      ageYears: Number(options.ageYears ?? 0) || 0,
-      avgSpeedMpm: Number(options.avgSpeedMpm ?? 70) || 70,
-      minutesElapsed: Number(options.minutesElapsed ?? 30) || 30,
+      ageYears: Number.isFinite(ageYears) && ageYears >= 0 ? ageYears : 7,
+      ...(Number.isFinite(avgSpeedMpm) && avgSpeedMpm > 0 ? { avgSpeedMpm } : {}),
+      minutesElapsed: Number.isFinite(minutesElapsed) && minutesElapsed >= 0 ? minutesElapsed : 30,
       epicentre: { lat, lon },
-      transportMode: 'foot',
+      transportMode: options.transportMode || 'foot',
+      radiusKm: Number(radiusKm),
       roads: pythonRoads
     });
     pythonPerimeter = pipeline;
     pythonRoadIntersections = pipeline;
     pythonSegments = pipeline.geographicSegments;
+
+    // Engine sectors are balanced by road length (bearing ranges). Their seed
+    // points drive the coverage Voronoi cells so operational sectors follow the
+    // engine's road-weighted division instead of an unrelated geometric grid.
+    if (Array.isArray(pipeline.searchSectors) && pipeline.searchSectors.length >= 4) {
+      engineSeeds = pipeline.searchSectors.map((sector) => ({
+        x: sector.seedX,
+        y: sector.seedY,
+        name: sector.zoneName,
+        terrain: sector.terrain,
+        landmarks: []
+      }));
+    }
+    // Boundary crossings are the real exit roads; prefer them over the legacy
+    // OSRM probe fallback when the engine found enough of them.
+    if (Array.isArray(pipeline.exits) && pipeline.exits.length >= 3) {
+      engineExits = pipeline.exits;
+    }
+    if (pipeline.roadStats && Number(pipeline.roadStats.totalSegments) > 0) {
+      engineRoadStats = pipeline.roadStats;
+    }
   } catch (err) {
     // External Python perimeter engine unavailable -> keep legacy behavior.
     pythonPerimeter = null;
     pythonRoadIntersections = null;
     pythonSegments = null;
+    engineSeeds = null;
+    engineExits = null;
+    engineRoadStats = null;
   }
 
   if (
@@ -130,24 +163,26 @@ async function resolveUrbanPartitionSeeds(lat, lon, radiusKm, options = {}) {
       (elements._nearestRoads && elements._nearestRoads.length > 0))
   ) {
     return {
-      urbanSeeds: selectSeedsFromOsm(elements, lat, lon, radiusKm),
-      exits: extractPerimeterExits(lat, lon, radiusKm, elements),
+      urbanSeeds: engineSeeds || selectSeedsFromOsm(elements, lat, lon, radiusKm),
+      exits: engineExits || extractPerimeterExits(lat, lon, radiusKm, elements),
       nearestRoads: Array.isArray(elements._nearestRoads) ? elements._nearestRoads : [],
       roadNetworkGeoJSON: elements._roadNetworkGeoJSON || { type: 'FeatureCollection', features: [] },
-      roadStats: elements._roadStats || null,
-      partitionSource: 'osm_roads',
+      roadStats: engineRoadStats || elements._roadStats || null,
+      partitionSource: engineSeeds ? 'python_engine' : 'osm_roads',
+      engineSectors: pythonPerimeter?.searchSectors || [],
       pythonPerimeter,
       pythonRoadIntersections,
       pythonSegments
     };
   }
   return {
-    urbanSeeds: buildFallbackUrbanSeeds(radiusKm),
-    exits: buildFallbackPerimeterExits(lat, lon, radiusKm),
+    urbanSeeds: engineSeeds || buildFallbackUrbanSeeds(radiusKm),
+    exits: engineExits || buildFallbackPerimeterExits(lat, lon, radiusKm),
     nearestRoads: [],
     roadNetworkGeoJSON: { type: 'FeatureCollection', features: [] },
-    roadStats: null,
-    partitionSource: 'urban_arterial',
+    roadStats: engineRoadStats,
+    partitionSource: engineSeeds ? 'python_engine' : 'urban_arterial',
+    engineSectors: pythonPerimeter?.searchSectors || [],
     pythonPerimeter,
     pythonRoadIntersections,
     pythonSegments
@@ -842,7 +877,10 @@ async function createApp(overrides = {}) {
           alertId: created.id,
           lat: created.lat,
           lon: created.lon,
-          radiusKm: created.radiusKm
+          radiusKm: created.radiusKm,
+          ageYears: created.age,
+          minutesElapsed: 30,
+          transportMode: 'foot'
         }).catch(() => {});
 
         return res.status(201).json({
@@ -1001,7 +1039,11 @@ async function createApp(overrides = {}) {
 
       if (needsRepartition) {
         const wilaya = findNearestWilaya(nextLat, nextLon);
-        const urbanMeta = await resolveUrbanPartitionSeeds(nextLat, nextLon, nextRadius);
+        const urbanMeta = await resolveUrbanPartitionSeeds(nextLat, nextLon, nextRadius, {
+          ageYears: existing.age,
+          minutesElapsed: 30,
+          transportMode: 'foot'
+        });
         patch.lat = nextLat;
         patch.lon = nextLon;
         patch.radiusKm = nextRadius;
@@ -1040,12 +1082,17 @@ async function createApp(overrides = {}) {
   });
 
   app.get('/api/urban-preview', validateWith(urbanPreviewQuerySchema, 'query'), async (req, res) => {
-    const { lat, lon, radiusKm } = req.validated.query;
-    const urbanMeta = await resolveUrbanPartitionSeeds(lat, lon, radiusKm);
+    const { lat, lon, radiusKm, age, minutesElapsed, transportMode } = req.validated.query;
+    const urbanMeta = await resolveUrbanPartitionSeeds(lat, lon, radiusKm, {
+      ageYears: age,
+      minutesElapsed,
+      transportMode
+    });
     const sectors = generateSearchSectors(lat, lon, radiusKm, urbanMeta);
     res.json({
       partitionSource: urbanMeta.partitionSource,
       sectors,
+      engineSectors: urbanMeta.engineSectors || [],
       exits: urbanMeta.exits,
       nearestRoads: urbanMeta.nearestRoads,
       roadNetworkGeoJSON: urbanMeta.roadNetworkGeoJSON,
@@ -1063,7 +1110,11 @@ async function createApp(overrides = {}) {
     async (req, res) => {
       const alert = await repo.getAlertById(req.params.id);
       if (!alert) return res.status(404).json({ error: 'الإنذار غير موجود' });
-      const urbanMeta = await resolveUrbanPartitionSeeds(alert.lat, alert.lon, alert.radiusKm);
+      const urbanMeta = await resolveUrbanPartitionSeeds(alert.lat, alert.lon, alert.radiusKm, {
+        ageYears: alert.age,
+        minutesElapsed: 30,
+        transportMode: alert.transportMode || 'foot'
+      });
       const updated = await repo.updateAlertFields(
         alert.id,
         {

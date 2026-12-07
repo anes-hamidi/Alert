@@ -21,11 +21,16 @@ function createEnrichmentSystem({
   let worker = null;
   let pendingAsyncCount = 0;
 
-  async function processJobData({ alertId, lat, lon, radiusKm }) {
+  async function processJobData({ alertId, lat, lon, radiusKm, ageYears, minutesElapsed, transportMode }) {
+    const engineOptions = {
+      ageYears: Number.isFinite(Number(ageYears)) ? Number(ageYears) : 7,
+      minutesElapsed: Number.isFinite(Number(minutesElapsed)) ? Number(minutesElapsed) : 30,
+      transportMode: transportMode || 'foot'
+    };
     const { data: urbanMeta, cached } = await getOrComputeUrbanCached(
       redisClient,
-      { lat, lon, radiusKm, ttlSec: 600 },
-      () => resolveUrbanFn(lat, lon, radiusKm)
+      { lat, lon, radiusKm, ...engineOptions, ttlSec: 600 },
+      () => resolveUrbanFn(lat, lon, radiusKm, engineOptions)
     );
     const wilaya = findNearestWilaya(lat, lon);
     const updated = await repo.updateAlertFields(

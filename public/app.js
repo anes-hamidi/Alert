@@ -53,6 +53,7 @@
     showTerrainColors: false,
     roadTiers: { public: true, branch: true, residential: true },
     previewRoadStats: null,
+    previewEngineSummary: null,
     selectedAlertId: null,
     flashReport: null,
     livePatrolTimer: null,
@@ -307,14 +308,18 @@
     previewTimer = setTimeout(async () => {
       if (getActiveAlert()) return;
       try {
+        const ageField = document.getElementById('age');
+        const age = Number(ageField?.value) || 7;
         const res = await fetch(
-          `/api/urban-preview?lat=${encodeURIComponent(fence.lat)}&lon=${encodeURIComponent(fence.lon)}&radiusKm=${encodeURIComponent(fence.radiusKm)}`
+          `/api/urban-preview?lat=${encodeURIComponent(fence.lat)}&lon=${encodeURIComponent(fence.lon)}&radiusKm=${encodeURIComponent(fence.radiusKm)}&age=${encodeURIComponent(age)}&minutesElapsed=30&transportMode=foot`
         );
         if (res.ok) {
           const data = await res.json();
           state.previewRoadStats = data.roadStats || null;
+          state.previewEngineSummary = data.pythonPerimeter?.engineSummary || data.engineSummary || null;
           map.setPreviewSectors(data.sectors || [], data.exits || [], data.roadNetworkGeoJSON);
           renderRoadStatsBox(state.previewRoadStats, data.roadNetworkGeoJSON);
+          renderEngineSummary(state.previewEngineSummary);
         }
       } catch {
         // ignore transient network errors during preview
@@ -398,10 +403,54 @@
     resEl.textContent = rs.residentialKm != null ? `${rs.residentialCount} • ${rs.residentialKm} كم` : `${rs.residentialCount}`;
   }
 
+  function renderEngineSummary(engine) {
+    const el = document.getElementById('engineSummaryLine');
+    if (!el) return;
+    if (!engine) {
+      el.style.display = 'none';
+      el.innerHTML = '';
+      return;
+    }
+
+    const rows = [];
+    const radius = Number(engine.radiusKm);
+    const estimated = Number(engine.estimatedRadiusKm);
+    if (Number.isFinite(radius)) {
+      const estimateNote =
+        engine.radiusSource === 'target' && Number.isFinite(estimated) && Math.abs(estimated - radius) >= 0.05
+          ? ` <span style="color:var(--muted);">(تقدير العمر/السرعة: ${estimated} كم)</span>`
+          : '';
+      rows.push(`📐 نطاق المحرك: <strong>${radius}</strong> كم${estimateNote}`);
+    }
+    if (Number.isFinite(Number(engine.totalRoadLengthKm))) {
+      rows.push(`🛣️ طول الطرق داخل النطاق: <strong>${engine.totalRoadLengthKm}</strong> كم`);
+    }
+    if (Number.isFinite(Number(engine.boundaryCrossingCount))) {
+      rows.push(`🚧 عبور الحدود: <strong>${engine.boundaryCrossingCount}</strong> نقطة • مخارج تشغيلية: <strong>${engine.exitCount ?? 0}</strong>`);
+    }
+    if (Number.isFinite(Number(engine.sectorCount))) {
+      rows.push(`🧩 قطاعات طرق متوازنة: <strong>${engine.sectorCount}</strong> • طرق رئيسية واصلة: <strong>${engine.leadingRoadCount ?? 0}</strong>`);
+    }
+    if (Array.isArray(engine.topRoads) && engine.topRoads.length) {
+      const top = engine.topRoads
+        .filter((r) => typeof r.name === 'string' && r.name.trim())
+        .slice(0, 3)
+        .map((r) => escapeHtml(r.name))
+        .filter(Boolean)
+        .join('، ');
+      if (top) rows.push(`🔝 أبرز الطرق: ${top}`);
+    }
+    if (engine.radiusCapped) rows.push('⚠️ تم تثبيت النطاق عند الحد الأقصى للمحرك');
+
+    el.innerHTML = rows.join('<br/>');
+    el.style.display = rows.length ? 'block' : 'none';
+  }
+
   function renderOpsPanel() {
     const alert = getActiveAlert();
     if (!alert) {
       renderRoadStatsBox(state.previewRoadStats);
+      renderEngineSummary(state.previewEngineSummary);
       stopLivePatrol();
       noActiveAlertBox.style.display = 'block';
       activeOpsPanel.style.display = 'none';
@@ -468,9 +517,11 @@
     const partBadgeEl = document.getElementById('opsPartitionBadge');
     if (partBadgeEl) {
       partBadgeEl.textContent =
-        cov.partitionSource === 'osm_roads'
-          ? '🗺️ التقسيم الذكي: مبني على الطرق والعمران الفعلي (OpenStreetMap)'
-          : '📐 التقسيم الذكي: قطاعات عمرانية ومحورية متصلة (تغطية 100% دون فجوات)';
+        cov.partitionSource === 'python_engine'
+          ? '🧠 التقسيم الذكي: محرك البحث بايثون v2 — قطاعات طرق متوازنة ومخارج حدودية دقيقة'
+          : cov.partitionSource === 'osm_roads'
+            ? '🗺️ التقسيم الذكي: مبني على الطرق والعمران الفعلي (OpenStreetMap)'
+            : '📐 التقسيم الذكي: قطاعات عمرانية ومحورية متصلة (تغطية 100% دون فجوات)';
     }
 
     opsCoverageBadge.textContent = `${cov.coveragePercent}%`;
@@ -569,8 +620,9 @@
       `;
     }
 
-    // 3-Tier Extracted Road Network Stats
+    // 3-Tier Extracted Road Network Stats + Python engine v2 summary
     renderRoadStatsBox(alert.roadStats, alert.roadNetworkGeoJSON);
+    renderEngineSummary(alert.roadStats?.engine || alert.pythonPerimeter?.engineSummary || null);
 
     // Nearest Exploitable Roads Around Epicenter
     const nearest = alert.nearestRoads || [];
@@ -1040,6 +1092,8 @@
   latInput.addEventListener('input', syncDraftToMap);
   lonInput.addEventListener('input', syncDraftToMap);
   radiusInput.addEventListener('input', syncDraftToMap);
+  const ageInput = document.getElementById('age');
+  if (ageInput) ageInput.addEventListener('input', syncDraftToMap);
 
   photoInput.addEventListener('change', () => {
     const file = photoInput.files[0];
@@ -1245,7 +1299,13 @@
     });
     if (res.ok) {
       const data = await res.json();
-      const src = data.alert?.coverage?.partitionSource === 'osm_roads' ? 'طرق OpenStreetMap' : 'النسيج المحوري';
+      const source = data.alert?.coverage?.partitionSource;
+      const src =
+        source === 'python_engine'
+          ? 'محرك البحث بايثون v2 (عمر/سرعة + طرق)'
+          : source === 'osm_roads'
+            ? 'طرق OpenStreetMap'
+            : 'النسيج المحوري';
       showToast(`تم تحديث التقسيم الذكي حسب (${src})`);
     }
   });

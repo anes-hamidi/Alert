@@ -1,381 +1,581 @@
 #!/usr/bin/env python3
 """
-Python engine for the interactive search perimeter layer (Nidaa Aman / Alert).
+Search Perimeter Engine v2 -- Nidaa Aman (Alert platform, Algeria)
 
-Purpose
--------
-This module implements the *search perimeter* computation layer in Python as an
-external engine for the Node.js platform (which owns the MapLibre UI + REST API).
+What it does
+------------
+Given a missing child's age, the time elapsed and an epicentre, the engine:
 
-Capabilities implemented here:
-1. Search perimeter calculation from the missing child's age and the average
-   walking speed (m/min), refreshed over time (temporal updates).
-2. Road tracking for every road that intersects the search perimeter.
-3. Geographic division of the area based on the total road network length
-   divided by the number of segments.
-4. Extraction of roads intersecting the perimeter + roads leading to the main road.
-5. Value-add filtering / aggregation before results are consumed by the ops system.
+  1. Estimates how far the child can have travelled (age/mode/speed based) and
+     builds the search perimeter (a true geodesic-correct disc).
+  2. Clips every road to the perimeter and reports the roads inside it.
+  3. Finds BOUNDARY CROSSINGS: the exact points where roads leave/enter the
+     perimeter (the "exit roads" teams must cover first).
+  4. Builds a junction graph and finds the roads that connect to the main
+     (public-tier) network, with the network distance to it.
+  5. Splits the covered road network into balanced search sectors (equal road
+     length per sector), so teams get comparable workloads.
+  6. Optionally forecasts how the perimeter grows over time (timeline).
 
-The heavy / complex parts of the perimeter logic are isolated inside this engine
-(class + pure functions) so the rest of the platform can call the engine as an
-external process (CLI / later HTTP service) and keep the interactive map layer fast.
+The engine is pure Python (stdlib only) and has no global state: the same input
+always gives the same output. Node.js can spawn it as a CLI today and wrap it in
+an HTTP service later.
 
-Author: Alert platform (Algeria) - perimeter / geofence domain.
+Coordinate conventions
+----------------------
+* Internal / legacy API fields: [lat, lon]
+* GeoJSON fields (``*_geojson``): [lon, lat]  (what MapLibre expects)
+
+CLI examples
+------------
+  python search_perimeter_engine.py --age 6 --minutes 45 --lat 36.7538 --lon 3.0588
+  python search_perimeter_engine.py --age 6 --lat 34.88 --lon -1.31 --roads roads.json --forecast 15,30,60
+  python search_perimeter_engine.py --age 9 --lat 36.75 --lon 3.05 --radius 5 --roads - --pretty
+  cat roads.geojson | python search_perimeter_engine.py --age 9 --roads - --pretty
 """
 
 from __future__ import annotations
 
 import argparse
+import bisect
+import heapq
 import json
 import math
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+import sys
+from dataclasses import asdict, dataclass, field
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-# ---------------------------------------------------------------------------
-# Constants (kept aligned with the platform policy layer)
-# ---------------------------------------------------------------------------
+SCHEMA_VERSION = "2.0"
+
+# --------------------------------------------------------------------------- #
+# Policy constants (tune here -- nothing else in the file needs to change)
+# --------------------------------------------------------------------------- #
 EARTH_RADIUS_KM = 6371.0
+KM_PER_DEG = EARTH_RADIUS_KM * math.pi / 180.0          # ~111.195 km per degree
 
-WALK_SPEED_DEFAULT_M_PER_MIN = 70.0
-BASE_PERIMETER_KM = 2.0
-BASE_CORRIDOR_KM = {"foot": 0.04, "vehicle": 0.09, "drone": 0.14}
-CORRIDOR_FACTOR = 2.0
-HARD_CAP_KM = 50.0
+# Child walking speed by age band (metres / minute). First matching band wins.
+AGE_SPEED_M_PER_MIN = ((3, 40.0), (6, 55.0), (10, 70.0), (14, 80.0), (200, 85.0))
+# Default speed per transport mode (metres / minute). "foot" uses the age table.
+MODE_SPEED_M_PER_MIN = {"bicycle": 250.0, "vehicle": 500.0}
+VALID_MODES = ("foot", "bicycle", "vehicle")
+
+SAFETY_MARGIN = 0.25         # radius = travelled * (1 + margin) + uncertainty + base
+LOCATION_UNCERTAINTY_KM = 0.2
+BASE_KM = 0.0                # extra fixed buffer; the legacy engine effectively used 2.0
 MIN_RADIUS_KM = 0.5
-TERRAIN_WIDTH_FACTOR = {"urban": 0.75, "roads": 1.0, "open": 1.4, "rough": 0.65}
+HARD_CAP_KM = 50.0
+
 VALID_TIERS = ("public", "branch", "residential")
-DEFAULT_SEGMENT_LENGTH_KM = 0.5
-DEFAULT_MAIN_TIER = "public"
-LEAD_TO_MAIN_KM = 2.0
+MAIN_TIER = "public"
+LEAD_TO_MAIN_KM = 2.0        # max network distance still considered "leads to main"
+SEGMENT_LENGTH_KM = 0.5      # size of one road piece used for sector balancing
+TEAM_WORKLOAD_KM = 10.0      # target road length per search sector / team
+MAX_SECTORS = 24
 
-# Temporal refresh key: perimeter is recomputed when age / elapsed time change.
-TEMPORAL_CACHE: Dict[Tuple[float, float, float], Dict[str, Any]] = {}
+# OSM highway -> platform tier
+HIGHWAY_TIER = {
+    "motorway": "public", "motorway_link": "public", "trunk": "public", "trunk_link": "public",
+    "primary": "public", "primary_link": "public", "secondary": "public", "secondary_link": "public",
+    "tertiary": "branch", "tertiary_link": "branch", "unclassified": "branch",
+    "residential": "residential", "living_street": "residential", "service": "residential",
+}
+
+DEFAULT_EPICENTRE = {"lat": 36.7538, "lon": 3.0588}      # Algiers (demo default only)
+
+LatLon = Tuple[float, float]
 
 
-# ---------------------------------------------------------------------------
-# Geometry helpers (pure python, no external deps)
-# ---------------------------------------------------------------------------
-def to_rad(deg: float) -> float:
-    return (float(deg) * math.pi) / 180.0
-
-
+# --------------------------------------------------------------------------- #
+# Geometry
+# --------------------------------------------------------------------------- #
 def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    """Great-circle distance in kilometers."""
-    dlat = to_rad(lat2 - lat1)
-    dlon = to_rad(lon2 - lon1)
-    a = (
-        math.sin(dlat / 2.0) ** 2
-        + math.cos(to_rad(lat1)) * math.cos(to_rad(lat2)) * math.sin(dlon / 2.0) ** 2
-    )
-    return EARTH_RADIUS_KM * 2.0 * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
+    """Great-circle distance in km."""
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dlat, dlon = p2 - p1, math.radians(lon2 - lon1)
+    a = math.sin(dlat / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dlon / 2) ** 2
+    return EARTH_RADIUS_KM * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
 
 
-def point_in_ring(lat: float, lon: float, ring: Sequence[Sequence[float]]) -> bool:
-    """Ray-casting point-in-polygon test. Ring points are [lat, lon]."""
-    inside = False
-    n = len(ring)
-    j = n - 1
-    for i in range(n):
-        xi, yi = float(ring[i][0]), float(ring[i][1])
-        xj, yj = float(ring[j][0]), float(ring[j][1])
-        if (yi > lon) != (yj > lon):
-            xinters = (xj - xi) * (lon - yi) / (yj - yi) + xi
-            if lon < xinters:
-                inside = not inside
-        j = i
-    return inside
+@dataclass(frozen=True)
+class LocalFrame:
+    """Flat km-based frame centred on the epicentre (accurate for <= ~50 km)."""
+    lat0: float
+    lon0: float
+
+    @property
+    def _kx(self) -> float:
+        return KM_PER_DEG * math.cos(math.radians(self.lat0))
+
+    def to_xy(self, lat: float, lon: float) -> Tuple[float, float]:
+        return ((lon - self.lon0) * self._kx, (lat - self.lat0) * KM_PER_DEG)
+
+    def to_latlon(self, x: float, y: float) -> LatLon:
+        return (self.lat0 + y / KM_PER_DEG, self.lon0 + x / self._kx)
 
 
-def segments_intersect(
-    ax: float, ay: float, bx: float, by: float,
-    cx: float, cy: float, dx: float, dy: float,
-) -> bool:
-    """Proper/improper segment intersection test."""
-    def cross(ox, oy, dx_, dy_, px, py):
-        return (dx_ - ox) * (py - oy) - (dy_ - oy) * (px - ox)
-
-    o1 = cross(ax, ay, bx - ax, by - ay, cx, cy)
-    o2 = cross(ax, ay, bx - ax, by - ay, dx, dy)
-    o3 = cross(cx, cy, dx - cx, dy - cy, ax, ay)
-    o4 = cross(cx, cy, dx - cx, dy - cy, bx, by)
-    if o1 * o2 < 0 and o3 * o4 < 0:
-        return True
-    # collinear / endpoint touching
-    def on_segment(px, py, qx, qy, rx, ry):
-        return min(px, qx) <= rx <= max(px, qx) and min(py, qy) <= ry <= max(py, qy)
-
-    if o1 == 0 and on_segment(ax, ay, cx, cy, bx, by): return True
-    if o2 == 0 and on_segment(ax, ay, dx, dy, bx, by): return True
-    if o3 == 0 and on_segment(cx, cy, ax, ay, dx, dy): return True
-    if o4 == 0 and on_segment(cx, cy, bx, by, dx, dy): return True
-    return False
+def bearing_deg(x: float, y: float) -> float:
+    """Compass bearing (0 = north, clockwise) of vector (x east, y north)."""
+    return math.degrees(math.atan2(x, y)) % 360.0
 
 
-def segment_intersects_ring(
-    lat1: float, lon1: float, lat2: float, lon2: float,
-    ring: Sequence[Sequence[float]],
-) -> bool:
-    """True when segment [a,b] intersects or lies inside the polygon ring."""
-    a_inside = point_in_ring(lat1, lon1, ring)
-    b_inside = point_in_ring(lat2, lon2, ring)
-    if a_inside or b_inside:
-        return True
-    n = len(ring)
-    j = n - 1
-    for i in range(n):
-        xi, yi = float(ring[i][0]), float(ring[i][1])
-        xj, yj = float(ring[j][0]), float(ring[j][1])
-        if segments_intersect(lat1, lon1, lat2, lon2, xi, yi, xj, yj):
-            return True
-        j = i
-    return False
-
-
-def buffer_polygon(
-    center_lat: float, center_lon: float, radius_km: float, sides: int = 64
-) -> List[List[float]]:
-    """Approximate Euclidean/disc buffer in lat/lon space (local projection approx)."""
-    ring: List[List[float]] = []
-    for i in range(sides):
-        ang = 2.0 * math.pi * i / sides
-        dlat = (radius_km / 111.32) * math.cos(to_rad(center_lat)) * math.cos(ang)
-        dlon = (radius_km / (111.32 * math.cos(to_rad(center_lat)))) * math.sin(ang)
-        ring.append([center_lat + dlat, center_lon + dlon])
-    ring.append(list(ring[0]))
+def circle_polygon(frame: LocalFrame, radius_km: float, sides: int = 72) -> List[LatLon]:
+    """Closed ring of [lat, lon] points approximating the perimeter circle."""
+    ring = [frame.to_latlon(radius_km * math.sin(2 * math.pi * i / sides),
+                            radius_km * math.cos(2 * math.pi * i / sides)) for i in range(sides)]
+    ring.append(ring[0])
     return ring
 
 
-# ---------------------------------------------------------------------------
-# Perimeter / radius computation
-# ---------------------------------------------------------------------------
-def compute_radius_km(
-    age_years: float,
-    avg_speed_m_per_min: float,
-    minutes_elapsed: float = 30.0,
-    transport_mode: str = "foot",
-    hard_cap_km: float = HARD_CAP_KM,
-    min_km: float = MIN_RADIUS_KM,
-) -> float:
-    """Compute the search perimeter radius from age + average walking speed (m/min)."""
-    mode = transport_mode if transport_mode in BASE_CORRIDOR_KM else "foot"
-    walked_km = (float(avg_speed_m_per_min) * float(minutes_elapsed)) / 1000.0
-    # Mild age-based policy scaling on top of the walking-driven corridor length.
-    age_factor = 1.0 + 0.25 * min(1.0, float(age_years) / 18.0)
-    radius = (BASE_PERIMETER_KM + walked_km * CORRIDOR_FACTOR) * age_factor
-    return max(float(min_km), min(float(hard_cap_km), radius))
+def clip_segment_to_circle(p: Tuple[float, float], q: Tuple[float, float], r: float
+                           ) -> Tuple[Optional[Tuple[float, float]], List[float]]:
+    """
+    Intersect segment p->q with the circle |xy| <= r (centre at origin).
+
+    Returns (inside_range, crossings):
+      inside_range -- (t_in, t_out) parameter interval inside the circle, or None
+      crossings    -- parameters t in (0, 1) where the segment crosses the boundary
+    """
+    dx, dy = q[0] - p[0], q[1] - p[1]
+    a = dx * dx + dy * dy
+    if a == 0.0:
+        return ((0.0, 0.0), []) if p[0] ** 2 + p[1] ** 2 <= r * r else (None, [])
+    b = 2.0 * (p[0] * dx + p[1] * dy)
+    c = p[0] ** 2 + p[1] ** 2 - r * r
+    disc = b * b - 4.0 * a * c
+    if disc <= 0.0:
+        return None, []
+    sq = math.sqrt(disc)
+    t1, t2 = (-b - sq) / (2 * a), (-b + sq) / (2 * a)
+    lo, hi = max(0.0, t1), min(1.0, t2)
+    if lo >= hi:
+        return None, []
+    return (lo, hi), [t for t in (t1, t2) if 0.0 < t < 1.0]
 
 
-def temporal_key(age_years: float, minutes_elapsed: float) -> Tuple[float, float, float]:
-    """Cache key so the perimeter is refreshed only when age / elapsed time change."""
-    return (round(float(age_years), 2), round(float(minutes_elapsed), 2), WALK_SPEED_DEFAULT_M_PER_MIN)
+# --------------------------------------------------------------------------- #
+# Radius / perimeter
+# --------------------------------------------------------------------------- #
+def default_speed_m_per_min(age_years: float, mode: str = "foot") -> float:
+    if mode in MODE_SPEED_M_PER_MIN:
+        return MODE_SPEED_M_PER_MIN[mode]
+    for max_age, speed in AGE_SPEED_M_PER_MIN:
+        if age_years < max_age:
+            return speed
+    return AGE_SPEED_M_PER_MIN[-1][1]
 
 
-def build_perimeter(
-    center_lat: float, center_lon: float, radius_km: float, sides: int = 64
-) -> List[List[float]]:
-    return buffer_polygon(float(center_lat), float(center_lon), float(radius_km), sides)
+@dataclass
+class RadiusEstimate:
+    radius_km: float            # outer (conservative) search radius
+    likely_km: float            # distance actually coverable at the given speed
+    speed_m_per_min: float
+    minutes_elapsed: float
+    transport_mode: str
+    capped: bool                # True when HARD_CAP_KM clipped the result
 
 
-# ---------------------------------------------------------------------------
-# Road tracking + division
-# ---------------------------------------------------------------------------
-def _road_length_km(road: Dict[str, Any]) -> float:
-    total = 0.0
-    geometry = road.get("geometry") or []
-    if not isinstance(geometry, list):
-        return 0.0
-    for seg in geometry:
-        if not isinstance(seg, (list, tuple)) or len(seg) < 2:
+def compute_radius(age_years: float, minutes_elapsed: float = 30.0,
+                   speed_m_per_min: Optional[float] = None, transport_mode: str = "foot",
+                   margin: float = SAFETY_MARGIN, uncertainty_km: float = LOCATION_UNCERTAINTY_KM,
+                   base_km: float = BASE_KM, min_km: float = MIN_RADIUS_KM,
+                   hard_cap_km: float = HARD_CAP_KM) -> RadiusEstimate:
+    """
+    radius = base + travelled * (1 + margin) + location_uncertainty, clamped to [min, cap]
+    travelled = speed * minutes   (speed defaults from age and transport mode)
+    """
+    if transport_mode not in VALID_MODES:
+        raise ValueError(f"transport_mode must be one of {VALID_MODES}")
+    if age_years < 0 or minutes_elapsed < 0:
+        raise ValueError("age and minutes_elapsed must be >= 0")
+    speed = float(speed_m_per_min) if speed_m_per_min else default_speed_m_per_min(age_years, transport_mode)
+    if speed <= 0:
+        raise ValueError("speed must be > 0")
+    travelled = speed * minutes_elapsed / 1000.0
+    raw = base_km + travelled * (1.0 + margin) + uncertainty_km
+    radius = max(min_km, min(hard_cap_km, raw))
+    return RadiusEstimate(round(radius, 4), round(min(travelled, hard_cap_km), 4), speed,
+                          minutes_elapsed, transport_mode, raw > hard_cap_km)
+
+
+# --------------------------------------------------------------------------- #
+# Road input (accepts legacy segment lists, polylines and GeoJSON)
+# --------------------------------------------------------------------------- #
+@dataclass
+class Road:
+    id: str
+    tier: str
+    road_class: str
+    name: str
+    parts: List[List[LatLon]]       # each part is a polyline of (lat, lon)
+
+
+def _valid_point(lat: float, lon: float) -> bool:
+    return -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0
+
+
+def _is_number(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _parts_from_geometry(geom: Any) -> List[List[LatLon]]:
+    """Normalise the supported geometry shapes into polylines of (lat, lon)."""
+    parts: List[List[LatLon]] = []
+    if isinstance(geom, dict):                                    # GeoJSON, [lon, lat]
+        kind, coords = geom.get("type"), geom.get("coordinates") or []
+        lines = [coords] if kind == "LineString" else coords if kind == "MultiLineString" else []
+        for line in lines:
+            parts.append([(float(c[1]), float(c[0])) for c in line if len(c) >= 2])
+    elif isinstance(geom, (list, tuple)) and geom:
+        first = geom[0]
+        if isinstance(first, (list, tuple)) and len(first) >= 2 and _is_number(first[0]):
+            parts.append([(float(c[0]), float(c[1])) for c in geom])        # polyline [lat, lon]
+        elif isinstance(first, (list, tuple)):                              # legacy: list of segments
+            for seg in geom:
+                if isinstance(seg, (list, tuple)) and len(seg) >= 2:
+                    parts.append([(float(c[0]), float(c[1])) for c in seg])
+    return [p for p in parts if len(p) >= 2 and all(_valid_point(a, b) for a, b in p)]
+
+
+def _tier_for(props: Dict[str, Any]) -> str:
+    tier = props.get("tier") or props.get("roadTier")
+    if tier in VALID_TIERS:
+        return tier
+    return HIGHWAY_TIER.get(str(props.get("road_class") or props.get("roadClass")
+                                or props.get("highway") or ""), "branch")
+
+
+def parse_roads(payload: Any) -> Tuple[List[Road], List[str]]:
+    """Accepts a list of roads, {"roads": [...]}, or a GeoJSON FeatureCollection."""
+    warnings: List[str] = []
+    if isinstance(payload, dict):
+        payload = payload.get("roads") or payload.get("features") or []
+    if not isinstance(payload, list):
+        return [], ["roads payload is not a list/FeatureCollection"]
+    roads: List[Road] = []
+    for idx, item in enumerate(payload):
+        if not isinstance(item, dict):
+            warnings.append(f"road #{idx}: not an object, skipped")
             continue
-        lat1, lon1 = float(seg[0][0]), float(seg[0][1])
-        lat2, lon2 = float(seg[1][0]), float(seg[1][1])
-        total += haversine_km(lat1, lon1, lat2, lon2)
-    return total
+        props = item.get("properties") if item.get("type") == "Feature" else item
+        props = props or {}
+        try:
+            parts = _parts_from_geometry(item.get("geometry"))
+        except (TypeError, ValueError, IndexError):
+            parts = []
+        if not parts:
+            warnings.append(f"road #{idx}: no valid geometry, skipped")
+            continue
+        roads.append(Road(
+            id=str(props.get("id") or props.get("roadId") or item.get("id") or f"road-{idx}"),
+            tier=_tier_for(props),
+            road_class=str(props.get("road_class") or props.get("roadClass") or props.get("highway") or ""),
+            name=str(props.get("name") or ""),
+            parts=parts,
+        ))
+    return roads, warnings
 
 
-def find_roads_intersecting_perimeter(
-    perimeter: Sequence[Sequence[float]], roads: List[Dict[str, Any]]
-) -> Dict[str, Any]:
-    """Return value-added info: roads intersecting the perimeter + total length."""
-    intersecting: List[Dict[str, Any]] = []
-    total_length_km = 0.0
-    for road in roads or []:
-        tier = road.get("tier") or road.get("roadTier") or "public"
-        if tier not in VALID_TIERS:
+# --------------------------------------------------------------------------- #
+# Road analysis
+# --------------------------------------------------------------------------- #
+def _node_key(lat: float, lon: float) -> Tuple[float, float]:
+    return (round(lat, 5), round(lon, 5))          # ~1 m snapping so shared vertices join
+
+
+@dataclass
+class _RoadStats:
+    inside_km: float = 0.0
+    crossings: List[Tuple[float, float]] = field(default_factory=list)   # xy
+    nodes: set = field(default_factory=set)
+
+
+def analyze_roads(frame: LocalFrame, radius_km: float, roads: Sequence[Road],
+                  segment_km: float = SEGMENT_LENGTH_KM, lead_km: float = LEAD_TO_MAIN_KM,
+                  main_tier: str = MAIN_TIER, sectors: Optional[int] = None) -> Dict[str, Any]:
+    stats: Dict[str, _RoadStats] = {}
+    tiers: Dict[str, str] = {}
+    adjacency: Dict[Tuple[float, float], List[Tuple[Tuple[float, float], float]]] = {}
+    node_roads: Dict[Tuple[float, float], set] = {}
+    pieces: List[Tuple[float, float, str]] = []         # (bearing, length_km, road_id)
+
+    for road in roads:
+        st = stats.setdefault(road.id, _RoadStats())
+        tiers[road.id] = road.tier
+        for part in road.parts:
+            xy = [frame.to_xy(a, b) for a, b in part]
+            for i in range(len(part) - 1):
+                p, q = xy[i], xy[i + 1]
+                inside, ts = clip_segment_to_circle(p, q, radius_km)
+                for t in ts:
+                    st.crossings.append((p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])))
+                if inside is None:
+                    continue
+                seg_len = math.hypot(q[0] - p[0], q[1] - p[1])
+                inside_len = (inside[1] - inside[0]) * seg_len
+                if inside_len <= 0:
+                    continue
+                st.inside_km += inside_len
+                # graph edge between the original vertices
+                ka, kb = _node_key(*part[i]), _node_key(*part[i + 1])
+                if ka != kb:
+                    adjacency.setdefault(ka, []).append((kb, seg_len))
+                    adjacency.setdefault(kb, []).append((ka, seg_len))
+                for k in (ka, kb):
+                    node_roads.setdefault(k, set()).add(road.id)
+                    st.nodes.add(k)
+                # balanced-sector pieces
+                n = max(1, math.ceil(inside_len / segment_km))
+                for j in range(n):
+                    t = inside[0] + (inside[1] - inside[0]) * (j + 0.5) / n
+                    mx, my = p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])
+                    pieces.append((bearing_deg(mx, my), inside_len / n, road.id))
+
+    hit_ids = [rid for rid, s in stats.items() if s.inside_km > 0]
+
+    # --- network distance to the main tier (multi-source Dijkstra) ---------- #
+    dist: Dict[Tuple[float, float], float] = {}
+    heap: List[Tuple[float, Tuple[float, float]]] = []
+    for node, rids in node_roads.items():
+        if any(tiers[r] == main_tier for r in rids):
+            dist[node] = 0.0
+            heap.append((0.0, node))
+    heapq.heapify(heap)
+    while heap:
+        d, node = heapq.heappop(heap)
+        if d > dist.get(node, math.inf):
             continue
-        geometry = road.get("geometry") or []
-        hit = False
-        for seg in geometry:
-            if not isinstance(seg, (list, tuple)) or len(seg) < 2:
-                continue
-            if segment_intersects_ring(
-                float(seg[0][0]), float(seg[0][1]), float(seg[1][0]), float(seg[1][1]), perimeter
-            ):
-                hit = True
-                break
-        if not hit:
-            continue
-        length_km = _road_length_km(road)
-        if length_km <= 0:
-            continue
-        total_length_km += length_km
-        intersecting.append({
-            "id": road.get("id") or road.get("roadId") or "UNKNOWN",
-            "tier": tier,
-            "road_class": road.get("road_class") or road.get("roadClass") or "",
-            "length_km": round(length_km, 4),
+        for nxt, w in adjacency.get(node, ()):
+            nd = d + w
+            if nd < dist.get(nxt, math.inf):
+                dist[nxt] = nd
+                heapq.heappush(heap, (nd, nxt))
+
+    def dist_to_main(rid: str) -> Optional[float]:
+        if tiers[rid] == main_tier:
+            return 0.0
+        best = min((dist.get(n, math.inf) for n in stats[rid].nodes), default=math.inf)
+        return None if best == math.inf else best
+
+    # --- junctions between main roads and other roads ------------------------ #
+    junctions = []
+    for node, rids in node_roads.items():
+        mains = sorted(r for r in rids if tiers[r] == main_tier)
+        others = sorted(r for r in rids if tiers[r] != main_tier)
+        if mains and others:
+            junctions.append({"lat": node[0], "lon": node[1],
+                              "main_roads": mains, "connecting_roads": others})
+
+    # --- sectors balanced by road length ------------------------------------- #
+    total_km = sum(stats[r].inside_km for r in hit_ids)
+    k = sectors or min(MAX_SECTORS, max(1, math.ceil(total_km / TEAM_WORKLOAD_KM)))
+    k = max(1, min(k, len(pieces) or 1))
+    pieces.sort()
+    sector_of: List[int] = []
+    running = 0.0
+    for brg, length, rid in pieces:
+        sector_of.append(min(k - 1, int((running + length / 2) / total_km * k)) if total_km else 0)
+        running += length
+    present = sorted(set(sector_of))
+    remap = {old: new for new, old in enumerate(present)}
+    cuts: List[float] = []
+    sector_rows: List[Dict[str, Any]] = []
+    for new, old in enumerate(present):
+        members = [pc for pc, s in zip(pieces, sector_of) if s == old]
+        cuts.append(members[0][0])
+        by_tier: Dict[str, float] = {}
+        for _, length, rid in members:
+            by_tier[tiers[rid]] = by_tier.get(tiers[rid], 0.0) + length
+        sector_rows.append({
+            "sector": new, "bearing_from": round(members[0][0], 1), "bearing_to": round(members[-1][0], 1),
+            "road_length_km": round(sum(m[1] for m in members), 3),
+            "road_count": len({m[2] for m in members}),
+            "road_ids": sorted({m[2] for m in members}),
+            "length_by_tier_km": {t: round(v, 3) for t, v in by_tier.items()},
         })
+
+    def sector_for(brg: float) -> int:
+        if not cuts:
+            return 0
+        i = bisect.bisect_right(cuts, brg) - 1
+        return i if i >= 0 else len(cuts) - 1
+
+    # --- boundary crossings ("exit roads") ----------------------------------- #
+    exits = []
+    for rid in hit_ids:
+        for x, y in stats[rid].crossings:
+            lat, lon = frame.to_latlon(x, y)
+            brg = bearing_deg(x, y)
+            exits.append({"road_id": rid, "tier": tiers[rid], "lat": round(lat, 6), "lon": round(lon, 6),
+                          "bearing": round(brg, 1), "sector": sector_for(brg)})
+    exits.sort(key=lambda e: (e["tier"] != main_tier, e["bearing"]))
+
+    # --- per-road report ------------------------------------------------------ #
+    meta = {r.id: r for r in roads}
+    tier_rank = {t: i for i, t in enumerate(VALID_TIERS)}
+    report = []
+    for rid in hit_ids:
+        d = dist_to_main(rid)
+        report.append({
+            "id": rid, "name": meta[rid].name, "tier": tiers[rid], "road_class": meta[rid].road_class,
+            "length_km": round(stats[rid].inside_km, 4),
+            "crosses_boundary": bool(stats[rid].crossings),
+            "distance_to_main_km": None if d is None else round(d, 4),
+            "leads_to_main": d is not None and d <= lead_km,
+        })
+    report.sort(key=lambda r: (tier_rank[r["tier"]], -r["length_km"]))
+    leading = [r for r in report if r["leads_to_main"] and r["tier"] != main_tier]
+
     return {
-        "perimeter": perimeter,
-        "intersecting_road_count": len(intersecting),
-        "intersecting_roads": intersecting,
-        "total_road_length_km": round(total_length_km, 4),
+        "intersecting_road_count": len(report),
+        "intersecting_roads": report,
+        "total_road_length_km": round(total_km, 4),
+        "leading_roads_to_main": leading,
+        "main_road_junctions": junctions,
+        "boundary_crossings": exits,
+        "search_sectors": sector_rows,
+        "geographic_segments": divide_geographic_area(total_km, segment_km),   # legacy field
     }
 
 
-def roads_leading_to_main_road(
-    perimeter_info: Dict[str, Any], roads: List[Dict[str, Any]], main_tier: str = DEFAULT_MAIN_TIER
-) -> List[Dict[str, Any]]:
-    """Keep only roads that lead toward the main road (public tier) inside the perimeter."""
-    result: List[Dict[str, Any]] = []
-    for road in perimeter_info.get("intersecting_roads") or []:
-        if str(road.get("tier")) == str(main_tier):
-            result.append(road)
-    return result
-
-
-def divide_geographic_area(total_road_length_km: float, segment_length_km: float = DEFAULT_SEGMENT_LENGTH_KM) -> int:
-    """Geographic division: total road length / number of segments."""
+def divide_geographic_area(total_road_length_km: float, segment_length_km: float = SEGMENT_LENGTH_KM) -> int:
+    """Legacy metric kept for the Node.js consumer: total road length / segment length."""
     if not math.isfinite(total_road_length_km) or total_road_length_km <= 0:
         return 1
-    segments = max(1, int(math.floor(float(total_road_length_km) / float(segment_length_km))))
-    return segments
+    return max(1, int(total_road_length_km // segment_length_km))
 
 
-# ---------------------------------------------------------------------------
-# Orchestration (external engine entrypoint)
-# ---------------------------------------------------------------------------
-class SearchPerimeterEngine:
-    """External perimeter engine: age/speed based perimeter + temporal refresh."""
-
-    def __init__(self) -> None:
-        self._cache: Dict[Tuple[float, float, float], Dict[str, Any]] = dict(TEMPORAL_CACHE)
-
-    def compute(self, age_years: float, avg_speed_m_per_min: float, minutes_elapsed: float = 30.0,
-                epicentre: Optional[Dict[str, float]] = None, transport_mode: str = "foot") -> Dict[str, Any]:
-        key = temporal_key(age_years, minutes_elapsed)
-        cached = self._cache.get(key)
-        if cached:
-            return cached
-        radius_km = compute_radius_km(age_years, avg_speed_m_per_min, minutes_elapsed, transport_mode)
-        center_lat = float((epicentre or {}).get("lat") or 36.7538)
-        center_lon = float((epicentre or {}).get("lon") or 3.0588)
-        perimeter = build_perimeter(center_lat, center_lon, radius_km)
-        info = find_roads_intersecting_perimeter(perimeter, [])
-        info["radius_km"] = radius_km
-        info["age_years"] = float(age_years)
-        info["avg_speed_m_per_min"] = float(avg_speed_m_per_min)
-        info["minutes_elapsed"] = float(minutes_elapsed)
-        info["transport_mode"] = transport_mode
-        info["epicentre"] = {"lat": center_lat, "lon": center_lon}
-        info["terrain"] = "urban"
-        self._cache[key] = info
-        return info
-
-    def perimeter_for(self, age_years: float, avg_speed_m_per_min: float, epicentre: Dict[str, float],
-                      minutes_elapsed: float = 30.0, transport_mode: str = "foot") -> Dict[str, Any]:
-        radius_km = compute_radius_km(age_years, avg_speed_m_per_min, minutes_elapsed, transport_mode)
-        perimeter = build_perimeter(float(epicentre.get("lat", 0.0)), float(epicentre.get("lon", 0.0)), radius_km)
-        return {
-            "radius_km": radius_km,
-            "perimeter": perimeter,
-            "epicentre": epicentre,
-            "age_years": float(age_years),
-            "avg_speed_m_per_min": float(avg_speed_m_per_min),
-            "minutes_elapsed": float(minutes_elapsed),
-            "transport_mode": transport_mode,
-        }
+# --------------------------------------------------------------------------- #
+# Orchestration
+# --------------------------------------------------------------------------- #
+def _ring_geojson(ring: Iterable[LatLon]) -> Dict[str, Any]:
+    return {"type": "Polygon", "coordinates": [[[lon, lat] for lat, lon in ring]]}
 
 
-def run_engine(
-    age_years: float,
-    avg_speed_m_per_min: float,
-    minutes_elapsed: float = 30.0,
-    epicentre: Optional[Dict[str, float]] = None,
-    roads: Optional[List[Dict[str, Any]]] = None,
-    transport_mode: str = "foot",
-    main_tier: str = DEFAULT_MAIN_TIER,
-) -> Dict[str, Any]:
-    """External entrypoint: full search perimeter pipeline."""
-    engine = SearchPerimeterEngine()
-    perimeter_info = engine.compute(age_years, avg_speed_m_per_min, minutes_elapsed, epicentre, transport_mode)
-    perimeter = perimeter_info["perimeter"]
-    intersecting = find_roads_intersecting_perimeter(perimeter, roads or [])
-    leading = roads_leading_to_main_road(intersecting, roads or [], main_tier=main_tier)
-    segments = divide_geographic_area(intersecting.get("total_road_length_km") or 0.0)
+def _validate_epicentre(epicentre: Optional[Dict[str, float]]) -> Dict[str, float]:
+    ep = epicentre or DEFAULT_EPICENTRE
+    lat, lon = float(ep["lat"]), float(ep["lon"])      # 0.0 is a valid coordinate
+    if not _valid_point(lat, lon):
+        raise ValueError("epicentre lat/lon out of range")
+    return {"lat": lat, "lon": lon}
+
+
+def run_engine(age_years: float, minutes_elapsed: float = 30.0,
+               epicentre: Optional[Dict[str, float]] = None, roads_payload: Any = None,
+               speed_m_per_min: Optional[float] = None, transport_mode: str = "foot",
+               forecast_minutes: Sequence[float] = (), sectors: Optional[int] = None,
+               target_radius_km: Optional[float] = None,
+               **radius_options: Any) -> Dict[str, Any]:
+    """
+    Full pipeline.
+
+    ``radius_options`` are forwarded to compute_radius (margin, base_km, ...).
+    ``target_radius_km`` overrides the age/speed estimate so the perimeter can
+    match an operator-provided search radius (the alert's ``radiusKm``).  The
+    estimate is still returned as ``estimated_radius_km`` for transparency, and
+    the growth timeline is scaled around the override instead of ignoring it.
+    """
+    ep = _validate_epicentre(epicentre)
+    frame = LocalFrame(ep["lat"], ep["lon"])
+    roads, warnings = parse_roads(roads_payload) if roads_payload else ([], [])
+
+    est = compute_radius(age_years, minutes_elapsed, speed_m_per_min, transport_mode, **radius_options)
+    estimated_radius_km = est.radius_km
+    if target_radius_km is not None:
+        target_radius_km = float(target_radius_km)
+        if not math.isfinite(target_radius_km) or target_radius_km <= 0:
+            raise ValueError("target radius must be a finite number > 0")
+        radius_km = max(MIN_RADIUS_KM, min(HARD_CAP_KM, target_radius_km))
+        radius_capped = target_radius_km > HARD_CAP_KM
+        radius_source = "target"
+    else:
+        radius_km = est.radius_km
+        radius_capped = est.capped
+        radius_source = "estimated"
+
+    ring = circle_polygon(frame, radius_km)
+    analysis = analyze_roads(frame, radius_km, roads, sectors=sectors)
+    if radius_capped:
+        warnings.append(f"radius capped at {HARD_CAP_KM} km")
+    if roads_payload and not roads:
+        warnings.append("no usable roads supplied; road analysis is empty")
+
+    # Keep the forecast proportional to the selected perimeter instead of
+    # silently snapping back to the age estimate.
+    scale = radius_km / estimated_radius_km if estimated_radius_km > 0 else 1.0
+    timeline = []
+    for m in sorted(set(float(x) for x in forecast_minutes)):
+        e = compute_radius(age_years, m, speed_m_per_min, transport_mode, **radius_options)
+        t_radius = max(MIN_RADIUS_KM, min(HARD_CAP_KM, e.radius_km * scale))
+        a = analyze_roads(frame, t_radius, roads)
+        timeline.append({"minutes_elapsed": m, "radius_km": round(t_radius, 4),
+                         "perimeter_geojson": _ring_geojson(circle_polygon(frame, t_radius)),
+                         "intersecting_road_count": a["intersecting_road_count"],
+                         "total_road_length_km": a["total_road_length_km"],
+                         "boundary_crossing_count": len(a["boundary_crossings"])})
+
     return {
-        "engine": "python_search_perimeter_engine",
-        "radius_km": perimeter_info.get("radius_km"),
-        "perimeter": perimeter,
-        "epicentre": perimeter_info.get("epicentre"),
-        "age_years": age_years,
-        "avg_speed_m_per_min": avg_speed_m_per_min,
-        "minutes_elapsed": minutes_elapsed,
-        "transport_mode": transport_mode,
-        "intersecting_road_count": intersecting.get("intersecting_road_count", 0),
-        "intersecting_roads": intersecting.get("intersecting_roads", []),
-        "total_road_length_km": intersecting.get("total_road_length_km", 0.0),
-        "leading_roads_to_main": leading,
-        "geographic_segments": segments,
+        "engine": "python_search_perimeter_engine", "schema_version": SCHEMA_VERSION,
+        "inputs": {"age_years": age_years, "minutes_elapsed": minutes_elapsed,
+                   "speed_m_per_min": est.speed_m_per_min, "transport_mode": transport_mode,
+                   "epicentre": ep},
+        "radius_km": radius_km, "estimated_radius_km": estimated_radius_km,
+        "likely_radius_km": est.likely_km, "radius_source": radius_source,
+        "radius_capped": radius_capped,
+        "epicentre": ep,
+        "perimeter": ring,                                 # legacy [lat, lon]
+        "perimeter_geojson": _ring_geojson(ring),          # [lon, lat] for MapLibre
+        **analysis,
+        "timeline": timeline,
+        "warnings": warnings,
         "value_added": True,
     }
+
+
+# --------------------------------------------------------------------------- #
+# CLI
+# --------------------------------------------------------------------------- #
+def _load_roads(path: Optional[str]) -> Any:
+    if not path:
+        return None
+    if path == "-":
+        return json.load(sys.stdin)
+    with open(path, "r", encoding="utf-8") as fh:
+        return json.load(fh)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Python search perimeter engine")
-    parser.add_argument("--age", type=float, default=6.0)
-    parser.add_argument("--speed", type=float, default=WALK_SPEED_DEFAULT_M_PER_MIN)
-    parser.add_argument("--minutes", type=float, default=30.0)
-    parser.add_argument("--lat", type=float, default=36.7538)
-    parser.add_argument("--lon", type=float, default=3.0588)
-    parser.add_argument("--radius", type=float, default=None)
-    parser.add_argument("--roads", type=str, default=None, help="JSON file of road features")
-    parser.add_argument("--output", type=str, default=None)
-    args = parser.parse_args(argv)
+    ap = argparse.ArgumentParser(description="Search perimeter engine v2")
+    ap.add_argument("--age", type=float, default=6.0)
+    ap.add_argument("--minutes", type=float, default=30.0)
+    ap.add_argument("--speed", type=float, default=None, help="m/min; default from age + mode")
+    ap.add_argument("--mode", choices=VALID_MODES, default="foot")
+    ap.add_argument("--lat", type=float, default=DEFAULT_EPICENTRE["lat"])
+    ap.add_argument("--lon", type=float, default=DEFAULT_EPICENTRE["lon"])
+    ap.add_argument("--roads", default=None, help="JSON/GeoJSON file, or '-' for stdin")
+    ap.add_argument("--forecast", default="", help="comma list of minutes, e.g. 15,30,60")
+    ap.add_argument("--sectors", type=int, default=None)
+    ap.add_argument("--radius", type=float, default=None,
+                    help="override the estimated radius in km (e.g. the alert's radiusKm)")
+    ap.add_argument("--margin", type=float, default=SAFETY_MARGIN)
+    ap.add_argument("--base-km", type=float, default=BASE_KM)
+    ap.add_argument("--output", default=None)
+    ap.add_argument("--pretty", action="store_true")
+    args = ap.parse_args(argv)
 
-    roads: List[Dict[str, Any]] = []
-    if args.roads:
-        with open(args.roads, "r", encoding="utf-8") as fh:
-            payload = json.load(fh)
-        roads = payload.get("roads") or payload.get("features") or payload if isinstance(payload, list) else []
+    try:
+        forecast = [float(x) for x in args.forecast.split(",") if x.strip()]
+        result = run_engine(args.age, args.minutes, {"lat": args.lat, "lon": args.lon},
+                            _load_roads(args.roads), args.speed, args.mode, forecast, args.sectors,
+                            margin=args.margin, base_km=args.base_km,
+                            target_radius_km=args.radius)
+    except (ValueError, KeyError, OSError, json.JSONDecodeError) as exc:
+        print(json.dumps({"engine": "python_search_perimeter_engine", "error": str(exc)}), file=sys.stderr)
+        return 2
 
-    engine = SearchPerimeterEngine()
-    result = engine.compute(args.age, args.speed, args.minutes, {"lat": args.lat, "lon": args.lon}, "foot")
-    perimeter_info = engine.perimeter_for(args.age, args.speed, {"lat": args.lat, "lon": args.lon}, args.minutes, "foot")
-    perimeter = perimeter_info["perimeter"]
-    intersecting = find_roads_intersecting_perimeter(perimeter, roads)
-    leading = roads_leading_to_main_road(intersecting, roads)
-    segments = divide_geographic_area(intersecting.get("total_road_length_km") or 0.0)
-
-    out: Dict[str, Any] = {
-        "engine": "python_search_perimeter_engine",
-        "radius_km": perimeter_info["radius_km"],
-        "perimeter": perimeter,
-        "epicentre": {"lat": args.lat, "lon": args.lon},
-        "age_years": args.age,
-        "avg_speed_m_per_min": args.speed,
-        "minutes_elapsed": args.minutes,
-        "transport_mode": "foot",
-        "intersecting_road_count": intersecting.get("intersecting_road_count", 0),
-        "intersecting_roads": intersecting.get("intersecting_roads", []),
-        "total_road_length_km": intersecting.get("total_road_length_km", 0.0),
-        "leading_roads_to_main": leading,
-        "geographic_segments": segments,
-        "value_added": True,
-    }
-    text = json.dumps(out, ensure_ascii=False, default=lambda o: o.__dict__ if hasattr(o, "__dict__") else str(o))
+    text = json.dumps(result, ensure_ascii=False, indent=2 if args.pretty else None)
     if args.output:
         with open(args.output, "w", encoding="utf-8") as fh:
-            json.dump(out, fh, ensure_ascii=False, default=lambda o: o.__dict__ if hasattr(o, "__dict__") else str(o))
+            fh.write(text)
     else:
         print(text)
     return 0
